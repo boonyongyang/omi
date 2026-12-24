@@ -107,7 +107,8 @@ class _CreateFolderBottomSheetState extends State<CreateFolderBottomSheet> {
         final result = await folderProvider.updateFolder(
           widget.folderToEdit!.id,
           name: name,
-          description: _descriptionController.text.trim().isEmpty ? null : _descriptionController.text.trim(),
+          // An omitted field is left as it is on the server, so a cleared description is sent as empty.
+          description: _descriptionController.text.trim(),
           color: colorHex,
           icon: _selectedIcon,
         );
