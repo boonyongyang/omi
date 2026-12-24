@@ -4,12 +4,14 @@ Real route, account gate, transactions, legal hold and runner on the Firestore e
 ``test_conversation_batch_purge_emulator.py`` says.
 """
 
+from datetime import datetime, timezone
 import json
 
 from fastapi.testclient import TestClient
 import pytest
 
 from database import conversation_batch_purge_jobs as jobs
+from database import conversation_tombstones
 from database.legal_holds import place_legal_hold
 from scripts import redrive_failed_conversation_deletes as tool
 from tests.integration.test_conversation_batch_purge_emulator import (  # noqa: F401  (pytest fixtures)
@@ -32,13 +34,17 @@ def check(plane, tmp_path, capsys):  # noqa: F811
         path.chmod(0o600)
         return str(path)
 
+    reviewed = {}
+
     def run(cids, *extra):
+        reviewed_at = reviewed.setdefault(tuple(cids), datetime.now(timezone.utc).isoformat())
         user = plane.client.collection('users').document(plane.uid)
         targets = [
             {
                 'uid': plane.uid,
                 'conversation_id': cid,
                 'marked_at': user.collection('deleted_conversations').document(cid).get().get('deleted_at').isoformat(),
+                'reviewed_at': reviewed_at,
                 'mode': 'cascade',
                 'cleared': [],
             }
@@ -60,8 +66,10 @@ def _fail_deletes(monkeypatch, route, plane, cids):  # noqa: F811
     def lost(*args, **kwargs):
         raise RuntimeError('synthetic retraction failure')
 
+    rows = plane.client.collection('users').document(plane.uid).collection('conversations')
     for cid in cids:
         _conversation(plane, cid)
+        rows.document(cid).update({'finished_at': datetime.now(timezone.utc)})
     with monkeypatch.context() as patch:
         patch.setattr(MemoryService, 'retract_conversation_memories', lost)
         patch.setattr(route.routes, 'retraction_can_be_skipped', lambda *args, **kwargs: False)
@@ -92,16 +100,41 @@ def test_a_failed_delete_is_accepted_then_erased_by_the_runner(plane, route, mon
     assert [row.id for row in rows.stream()] == ['kept']
 
 
-def test_a_later_write_and_a_later_hold_both_stop_the_erasure(plane, route, monkeypatch, check):  # noqa: F811
-    _fail_deletes(monkeypatch, route, plane, ['edited', 'held'])
-    rows = plane.client.collection('users').document(plane.uid).collection('conversations')
+def test_use_after_the_request_and_a_later_hold_both_stop_the_erasure(plane, route, monkeypatch, check):  # noqa: F811
+    cids = ['edited', 'task', 'held']
+    _fail_deletes(monkeypatch, route, plane, cids)
+    user = plane.client.collection('users').document(plane.uid)
+    rows = user.collection('conversations')
     rows.document('edited').update({'structured': {'title': 'renamed by the person'}})
+    user.collection('action_items').document('new').set({'conversation_id': 'task', 'description': 'added later'})
 
-    found, digest = check(['edited', 'held'])[1:]
-    assert found == {'changed_since': 1, 'ready': 1}
-    assert check(['edited', 'held'], '--execute', '--confirm', digest, '--limit', '5')[0] == 0
+    found, digest = check(cids)[1:]
+    assert found == {'used_after_request': 2, 'ready': 1}
+    assert check(cids, '--execute', '--confirm', digest, '--limit', '5')[0] == 0
 
     # A hold that lands after the acceptance is checked again by the runner, before anything is erased.
     place_legal_hold(plane.uid, issuer='admin', firestore_client=plane.client)
     assert _drain_erasures(monkeypatch, route, passes=1) == ['held']
-    assert rows.document('held').get().exists and rows.document('edited').get().exists
+    assert all(rows.document(cid).get().exists for cid in cids)
+
+
+@pytest.mark.parametrize('change', ['edit', 'marker'])
+def test_a_change_between_the_last_check_and_the_commit_is_refused(
+    plane, route, monkeypatch, check, change  # noqa: F811
+):
+    _fail_deletes(monkeypatch, route, plane, ['raced'])
+    user = plane.client.collection('users').document(plane.uid)
+    row, marker = (user.collection(name).document('raced') for name in ('conversations', 'deleted_conversations'))
+    digest = check(['raced'])[2]
+    accept = conversation_tombstones.accept_deletion
+
+    def late(*args, **kwargs):
+        row.update({'starred': True}) if change == 'edit' else marker.delete()
+        accept(*args, **kwargs)
+
+    monkeypatch.setattr(conversation_tombstones, 'accept_deletion', late)
+    code, found, _ = check(['raced'], '--execute', '--confirm', digest)
+    assert (code, found) == (2, {'ready': 1})
+    assert 'deleted' not in row.get().to_dict()
+    assert marker.get().exists is (change == 'edit')
+    assert not jobs.erasure_job_ref(plane.client, plane.uid, 'raced').get().exists

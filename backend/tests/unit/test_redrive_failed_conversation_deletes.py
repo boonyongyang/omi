@@ -8,12 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from database.conversation_batch_purge_jobs import erasure_job_id
-from database.legal_holds import LegalHoldActive
+from database.legal_holds import LegalHoldActive, LegalHoldAuthorityUnavailable
 from scripts import redrive_failed_conversation_deletes as tool
 
 UID, CID = 'synthetic-owner-000000000001', 'synthetic-conversation-1'
 OTHER = 'synthetic-owner-000000000002'
 MARKED = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+REVIEWED = MARKED + timedelta(days=2)
+SPOKEN = {'finished_at': MARKED - timedelta(minutes=5)}
 MARKER, ROW = f'users/{UID}/deleted_conversations/{CID}', f'users/{UID}/conversations/{CID}'
 JOB = f'conversation_erasure_jobs/{erasure_job_id(UID, CID)}'
 
@@ -22,7 +24,7 @@ class FakeStore:
     project, _database = 'demo-redrive', '(default)'
 
     def __init__(self, docs):
-        self.docs, self.written = docs, {}
+        self.docs, self.written, self.created = docs, {}, {}
 
     def collection(self, name):
         return FakeRef(self, name)
@@ -39,16 +41,35 @@ class FakeRef:
 
     def get(self, field_paths=None):
         data = self.store.docs.get(self.path)
+        before = MARKED - timedelta(days=1)
         return SimpleNamespace(
             exists=data is not None,
             to_dict=lambda: data,
-            update_time=self.store.written.get(self.path, MARKED - timedelta(days=1)),
+            update_time=self.store.written.get(self.path, before),
+            create_time=self.store.created.get(self.path, before),
         )
+
+    def where(self, *, filter):
+        assert (filter.field_path, filter.op_string, filter.value) == ('conversation_id', '==', CID)
+        return self
+
+    def select(self, fields):
+        assert fields == ['created_at', 'updated_at', 'completed_at']
+        return self
+
+    def limit(self, count):
+        self.count = count
+        return self
+
+    def stream(self):
+        return [self.document(name).get() for name in ('t1', 't2') if f'{self.path}/{name}' in self.store.docs][
+            : self.count
+        ]
 
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
-    store = FakeStore({MARKER: {'deleted_at': MARKED}, ROW: {}})
+    store = FakeStore({MARKER: {'deleted_at': MARKED}, ROW: SPOKEN})
     held, accepted = set(), []
 
     def permitted(uid):
@@ -56,11 +77,12 @@ def world(monkeypatch, tmp_path):
             raise LegalHoldActive('held')
 
     monkeypatch.setattr(tool, 'runtime_client', lambda: store)
+    monkeypatch.setattr('database.account_deletion_marker.account_deletion_firestore_client', lambda: store)
     monkeypatch.setattr('database.legal_holds.assert_account_deletion_permitted', permitted)
     monkeypatch.setattr('utils.conversations.deletion_batch_purge.accepts_conversation_deletes', lambda: True)
     monkeypatch.setattr(
         'database.conversation_tombstones.accept_deletion',
-        lambda uid, cid, *, expected_exists: accepted.append((uid, cid, expected_exists)),
+        lambda uid, cid, *, expected_exists, reviewed: accepted.append((uid, cid, expected_exists, reviewed)),
     )
 
     def write(name, text, mode=0o600):
@@ -70,7 +92,14 @@ def world(monkeypatch, tmp_path):
         return str(path)
 
     def targets(*changes):
-        base = {'uid': UID, 'conversation_id': CID, 'marked_at': MARKED.isoformat(), 'mode': 'cascade', 'cleared': []}
+        base = {
+            'uid': UID,
+            'conversation_id': CID,
+            'marked_at': MARKED.isoformat(),
+            'reviewed_at': REVIEWED.isoformat(),
+            'mode': 'cascade',
+            'cleared': [],
+        }
         return write('targets.json', json.dumps([{**base, **change} for change in changes or ({},)]))
 
     write('exclusions.csv', f'uid,reason\n{OTHER},dispute\n')
@@ -91,7 +120,7 @@ def digest(capsys):
 
 
 def states(capsys):
-    return json.loads('{' + capsys.readouterr().out.split('{', 1)[1])
+    return json.loads('{' + capsys.readouterr().out.split('{', 1)[1].split('}')[0] + '}')
 
 
 def test_check_is_read_only_and_prints_no_id(world, capsys):
@@ -110,6 +139,7 @@ def test_check_is_read_only_and_prints_no_id(world, capsys):
         ({ROW: {'deleted': True}, JOB: {}}, 'accepted'),
         ({ROW: {'deleted': True}}, 'accepted_without_job'),
         ({ROW: {'sync_merged_into': 'survivor'}}, 'merged'),
+        ({ROW: {'status': 'merging', 'merge_job_id': 'job'}}, 'merged'),
         ({JOB: {}}, 'job_already_owed'),
         ({MARKER: None}, 'no_marker'),
         ({MARKER: {'deleted_at': MARKED + timedelta(seconds=1)}}, 'marker_changed'),
@@ -123,13 +153,77 @@ def test_only_an_untouched_failed_delete_is_ready(world, capsys, docs, expected)
     assert states(capsys) == {expected: 1}
 
 
-def test_a_later_write_needs_a_decision_for_that_conversation(world, capsys):
-    world.store.written[ROW] = MARKED + timedelta(microseconds=1)
+TASK = f'users/{UID}/action_items/t1'
+LATER = MARKED + timedelta(microseconds=1)
+COPIED = tool.DATABASE_COPY_ENDED - timedelta(days=3)
+
+
+@pytest.mark.parametrize(
+    'docs, written',
+    [
+        ({}, {ROW: LATER}),
+        ({ROW: {'finished_at': LATER}}, {}),
+        ({ROW: {}}, {}),
+        ({ROW: {**SPOKEN, 'visibility': 'shared'}}, {}),
+        *[({ROW: {**SPOKEN, name: 'set'}}, {}) for name in tool.OWN_EDITS],
+        ({TASK: {}}, {TASK: LATER}),
+        ({TASK: {'created_at': MARKED - timedelta(days=1), 'updated_at': LATER}}, {}),
+        ({TASK: {'completed_at': LATER}}, {}),
+    ],
+)
+def test_any_sign_of_use_needs_a_decision_for_that_conversation(world, capsys, docs, written):
+    world.store.docs.update(docs)
+    world.store.written.update(written)
     world.run()
-    assert states(capsys) == {'changed_since': 1}
-    world.targets({'cleared': ['changed_since']})
+    assert states(capsys) == {'used_after_request': 1}
+    world.targets({'cleared': ['used_after_request']})
     world.run()
     assert states(capsys) == {'ready': 1}
+
+
+@pytest.mark.parametrize('path', [ROW, TASK])
+def test_a_write_after_the_review_cannot_be_cleared(world, capsys, path):
+    world.store.docs.setdefault(TASK, {})
+    world.store.written[path] = REVIEWED + timedelta(microseconds=1)
+    world.targets({'cleared': ['used_after_request']})
+    world.run()
+    assert states(capsys) == {'changed_since_review': 1}
+
+
+def test_the_database_copy_is_not_a_change_but_a_write_after_it_is(world, capsys):
+    marked = COPIED - timedelta(days=25)
+    world.store.docs.update(
+        {
+            MARKER: {'deleted_at': marked},
+            ROW: {'finished_at': marked, 'visibility': 'private', 'starred': False},
+            TASK: {},
+        }
+    )
+    world.store.created.update({ROW: COPIED, TASK: COPIED})
+    world.store.written.update({ROW: COPIED, TASK: COPIED})
+    world.targets({'marked_at': marked.isoformat()})
+    world.run()
+    assert states(capsys) == {'ready': 1}
+    world.store.written[ROW] = COPIED + timedelta(seconds=1)
+    world.run()
+    assert states(capsys) == {'used_after_request': 1}
+
+
+def test_too_many_tasks_stop_the_check(world, monkeypatch, capsys):
+    monkeypatch.setattr(tool, 'TASK_LIMIT', 1)
+    world.store.docs[TASK] = {}
+    assert world.run() == 2
+    assert 'too many tasks' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('form', ['uid_{}', '{}_dispute', 'dispute-{}', '{}-2026', '"{}"', '{}'])
+def test_an_account_is_listed_whatever_surrounds_its_id(world, capsys, form):
+    world.write('exclusions.csv', form.format(UID))
+    world.run()
+    assert states(capsys) == {'excluded': 1}
+    world.write('protected.json', form.format(UID))
+    world.run()
+    assert states(capsys) == {'protected': 1}
 
 
 def test_exclusion_can_be_cleared_and_protection_cannot(world, capsys):
@@ -142,8 +236,9 @@ def test_exclusion_can_be_cleared_and_protection_cannot(world, capsys):
     world.write('protected.json', json.dumps([UID]))
     world.run()
     assert states(capsys) == {'protected': 1}
-    world.targets({'cleared': ['protected']})
-    assert world.run() == 2
+    for cleared in (['protected'], {'excluded': False}, 'excluded'):
+        world.targets({'cleared': cleared})
+        assert world.run() == 2
 
 
 def test_hold_and_unproven_mode_are_not_ready(world, capsys):
@@ -155,40 +250,85 @@ def test_hold_and_unproven_mode_are_not_ready(world, capsys):
     assert states(capsys) == {'held': 1}
 
 
-def test_execute_needs_the_digest_of_the_same_list(world, capsys):
+def test_execute_needs_the_digest_of_the_same_inputs_and_runtime(world, capsys, monkeypatch):
     world.run()
     confirmed = digest(capsys)
     assert world.run('--execute') == 2
-    world.targets({'cleared': ['changed_since']})
+    world.targets({'cleared': ['excluded']})
     assert world.run('--execute', '--confirm', confirmed) == 2
-    assert world.accepted == []
     world.targets()
+    for name in ('exclusions.csv', 'protected.json'):
+        right = (world.folder / name).read_text()
+        world.write(name, right + '\nanother-account-0000001')
+        assert world.run('--execute', '--confirm', confirmed) == 2
+        world.write(name, right)
+    with monkeypatch.context() as patch:
+        patch.setenv('PINECONE_INDEX_NAME', 'another-index')
+        assert world.run('--execute', '--confirm', confirmed) == 2
+    assert world.accepted == []
     assert world.run('--execute', '--confirm', confirmed) == 0
-    assert world.accepted == [(UID, CID, True)]
+    assert world.accepted == [(UID, CID, True, (MARKED - timedelta(days=1), MARKED))]
+
+
+def test_holds_in_another_database_are_refused(world, capsys, monkeypatch):
+    other = SimpleNamespace(project='demo-redrive', _database='other')
+    monkeypatch.setattr('database.account_deletion_marker.account_deletion_firestore_client', lambda: other)
+    assert world.run() == 2
+    assert 'different databases' in capsys.readouterr().err
+
+
+def test_an_unreadable_hold_stops_the_run(world, capsys, monkeypatch):
+    def down(uid):
+        raise LegalHoldAuthorityUnavailable('down')
+
+    monkeypatch.setattr('database.legal_holds.assert_account_deletion_permitted', down)
+    assert world.run() == 2
+    assert capsys.readouterr().err == 'failed: LegalHoldAuthorityUnavailable\n'
 
 
 def test_execute_accepts_one_by_default_and_skips_the_rest(world, capsys):
-    second = f'users/{UID}/conversations/second'
-    world.store.docs.update({second: {}, f'users/{UID}/deleted_conversations/second': {'deleted_at': MARKED}})
-    world.store.docs[f'users/{UID}/conversations/third'] = {'sync_merged_into': 'survivor'}
-    world.targets({'conversation_id': 'third'}, {}, {'conversation_id': 'second'})
+    held = 'synthetic-owner-000000000003'
+    world.store.docs.update(
+        {
+            f'users/{held}/conversations/{CID}': {'sync_merged_into': 'survivor'},
+            f'users/{OTHER}/conversations/{CID}': SPOKEN,
+            f'users/{OTHER}/deleted_conversations/{CID}': {'deleted_at': MARKED},
+        }
+    )
+    world.write('exclusions.csv', held)
+    world.write('protected.json', held)
+    world.targets({'uid': held}, {}, {'uid': OTHER})
     world.run()
     confirmed = digest(capsys)
     assert world.run('--execute', '--confirm', confirmed) == 0
-    assert world.accepted == [(UID, CID, True)]
+    assert [entry[0] for entry in world.accepted] == [UID]
+    assert 'accepted=1\n' in capsys.readouterr().out
+
+
+def test_execute_with_nothing_ready_is_not_a_success(world, capsys):
+    world.held.add(UID)
+    world.run()
+    assert world.run('--execute', '--confirm', digest(capsys)) == 1
+    assert 'accepted=0\n' in capsys.readouterr().out
 
 
 def test_execute_stops_when_a_conversation_changes_after_the_check(world, capsys, monkeypatch):
     world.run()
     confirmed = digest(capsys)
-    answers = iter(['ready', 'held'])
-    monkeypatch.setattr(tool, 'state', lambda *args: next(answers))
+    monkeypatch.setattr('utils.conversations.deletion_batch_purge.accepts_conversation_deletes', lambda: use(world))
     assert world.run('--execute', '--confirm', confirmed) == 2
+    printed = capsys.readouterr()
+    assert 'became used_after_request' in printed.err and 'accepted=0\n' in printed.out
     assert world.accepted == []
 
 
+def use(world):
+    world.store.docs[ROW] = {**SPOKEN, 'starred': True}
+    return True
+
+
 def test_execute_stops_at_the_first_failure_without_its_text(world, capsys, monkeypatch):
-    def fail(uid, cid, *, expected_exists):
+    def fail(uid, cid, **_):
         raise RuntimeError(f'{uid} {cid}')
 
     monkeypatch.setattr('database.conversation_tombstones.accept_deletion', fail)
@@ -196,17 +336,28 @@ def test_execute_stops_at_the_first_failure_without_its_text(world, capsys, monk
     confirmed = digest(capsys)
     assert world.run('--execute', '--confirm', confirmed) == 2
     printed = capsys.readouterr()
-    assert 'RuntimeError; accepted=0' in printed.err
+    assert printed.err == 'failed: RuntimeError\n' and 'accepted=0 last=unknown' in printed.out
     assert UID not in printed.out + printed.err and CID not in printed.out + printed.err
 
 
-def test_a_failed_read_prints_only_its_type(world, capsys, monkeypatch):
+@pytest.mark.parametrize(
+    'error, text', [(ConnectionError(ROW), 'failed: ConnectionError'), (KeyboardInterrupt(ROW), 'interrupted')]
+)
+def test_a_stopped_read_prints_no_id(world, capsys, monkeypatch, error, text):
     def fail(*args):
-        raise ConnectionError(ROW)
+        raise error
 
     monkeypatch.setattr(tool, 'state', fail)
     assert world.run() == 2
-    assert capsys.readouterr().err == 'failed: ConnectionError\n'
+    printed = capsys.readouterr().err
+    assert printed.startswith(text) and UID not in printed
+
+
+def test_wrong_arguments_are_not_repeated(world, capsys):
+    for extra in (['--uid', UID], ['--limit', UID]):
+        with pytest.raises(SystemExit) as stopped:
+            world.run(*extra)
+        assert stopped.value.code == 2 and UID not in capsys.readouterr().err
 
 
 def test_execute_refuses_a_runtime_that_cannot_dispatch(world, capsys, monkeypatch):
@@ -224,9 +375,14 @@ def test_unsafe_input_files_are_refused(world):
     world.write('protected.json', '{}')
     assert world.run() == 2
     world.write('protected.json', OTHER)
-    old = (datetime.now(timezone.utc) - timedelta(hours=25)).timestamp()
-    os.utime(world.folder / 'exclusions.csv', (old, old))
-    assert world.run() == 2
+    for hours in (-25, 1):
+        moment = (datetime.now(timezone.utc) + timedelta(hours=hours)).timestamp()
+        os.utime(world.folder / 'exclusions.csv', (moment, moment))
+        assert world.run() == 2
     world.write('exclusions.csv', OTHER)
     world.targets({}, {})
     assert world.run() == 2
+    world.targets({'reviewed_at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()})
+    assert world.run() == 2
+    world.targets()
+    assert world.run() == 0
