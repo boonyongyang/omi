@@ -97,6 +97,32 @@ void main() {
     _expectDay(_parse('12 sept 2025'), 2025, 9, 12);
   });
 
+  test('ordinal days parse in either order', () {
+    _expectDay(_parse('september 12th'), 2026, 9, 12);
+    _expectDay(_parse('sept 1st'), 2026, 9, 1);
+    _expectDay(_parse('sept 22nd, 2025'), 2025, 9, 22);
+    _expectDay(_parse('May 3RD 2025'), 2025, 5, 3);
+    _expectDay(_parse('12th september'), 2026, 9, 12);
+
+    final qualified = _parse('call on sept 12th');
+    _expectDay(qualified, 2026, 9, 12);
+    expect(qualified.query, 'call');
+  });
+
+  test('an ordinal that is not the day stays in the query', () {
+    final birthday = _parse('15 march 50th birthday');
+    _expectDay(birthday, 2026, 3, 15);
+    expect(birthday.query, '50th birthday');
+
+    final floor = _parse('1st september 22nd floor');
+    _expectDay(floor, 2026, 9, 1);
+    expect(floor.query, '22nd floor');
+
+    final june = _parse('party in june 40th birthday');
+    expect(june.startDate, DateTime(2026, 6, 1));
+    expect(june.query, 'party 40th birthday');
+  });
+
   test('numeric US month/day parses with and without a year', () {
     _expectDay(_parse('9/12'), 2026, 9, 12);
     _expectDay(_parse('9/12/2025'), 2025, 9, 12);
@@ -115,7 +141,7 @@ void main() {
   });
 
   test('invalid date-looking phrases stay plain text without partial matches', () {
-    for (final phrase in ['sept 32', 'feb 30', '9/31', '2/30', '13/1']) {
+    for (final phrase in ['sept 32', 'sept 32nd', 'feb 30', '9/31', '2/30', '13/1']) {
       final result = _parse(phrase);
       expect(result.hasDateFilter, isFalse, reason: phrase);
       expect(result.query, phrase);

@@ -128,12 +128,21 @@ ConversationDateQuery parseConversationDateQuery(String input, {DateTime? now}) 
     final delta = (today.weekday - target) % DateTime.daysPerWeek;
     return _dayRangeAt(DateTime(today.year, today.month, today.day - delta));
   });
-  scan(RegExp('(?<!\\w)($_monthToken)\\s*(\\d{1,2})(?:\\s*,?\\s*(\\d{4}))?(?!\\w)', caseSensitive: false), (m) {
+  ({DateTime start, DateTime end})? monthFirstDay(Match m) {
     final month = _months[m.group(1)!.toLowerCase()]!;
     final day = int.parse(m.group(2)!);
     final year = m.group(3) != null ? int.parse(m.group(3)!) : today.year;
     return _dayRange(year, month, day);
-  });
+  }
+
+  scan(RegExp('(?<!\\w)($_monthToken)\\s*(\\d{1,2})(?:\\s*,?\\s*(\\d{4}))?(?!\\w)', caseSensitive: false),
+      monthFirstDay);
+  // An ordinal is ordinary text after a day-first date ("15 march 50th birthday") or past 31 ("in june 40th birthday").
+  const dayBefore = '(?<!\\w)\\d{1,2}(?:st|nd|rd|th)?\\s*';
+  scan(
+      RegExp('(?<!\\w)(?<!$dayBefore)($_monthToken)\\s*([12]?\\d|3[01])(?:st|nd|rd|th)(?:\\s*,?\\s*(\\d{4}))?(?!\\w)',
+          caseSensitive: false),
+      monthFirstDay);
   scan(
       RegExp('(?<!\\w)(\\d{1,2})(?:st|nd|rd|th)?\\s*($_monthToken)(?:\\s*,?\\s*(\\d{4}))?(?!\\w)',
           caseSensitive: false), (m) {
