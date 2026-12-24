@@ -101,6 +101,40 @@ void main() {
     });
   }
 
+  for (final typed in [
+    (goal: null, current: '2,5', target: '7,5', saved: (2.5, 7.5)),
+    (goal: _goal('a', 'Walk'), current: '2,5', target: '12,75', saved: (2.5, 12.75)),
+    (goal: null, current: '0,125', target: '10,000', saved: (0.125, 10000.0)),
+    (goal: null, current: '2.5', target: '1,250.5', saved: (2.5, 1250.5)),
+  ]) {
+    testWidgets('${typed.goal?.id ?? 'new'} goal: ${typed.current} of ${typed.target} is saved as typed',
+        (tester) async {
+      (double, double)? saved;
+      await tester.pumpWidget(_app((context) => TextButton(
+            onPressed: () => showGoalFormSheet(
+              context,
+              goal: typed.goal,
+              onSave: (title, current, target, emoji) {
+                saved = (current, target);
+                return true;
+              },
+            ),
+            child: const Text('open'),
+          )));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).at(0), 'Run');
+      await tester.enterText(find.byType(TextField).at(1), typed.current);
+      await tester.enterText(find.byType(TextField).at(2), typed.target);
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('goal_save_button')));
+      await tester.pumpAndSettle();
+
+      expect(saved, typed.saved);
+    });
+  }
+
   testWidgets('the goal sheet asks before discarding an edited title', (tester) async {
     String? saved;
     await tester.pumpWidget(_app((context) => TextButton(

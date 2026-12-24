@@ -107,6 +107,15 @@ class _GoalFormSheetState extends State<GoalFormSheet> {
   // Both fields are parsed on every save, even when only the title or icon changed.
   static String _rawNum(double v) => v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toString();
 
+  static final _groupedThousands = RegExp(r'^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$');
+
+  /// Many regions' decimal keypads type a comma, which [double.tryParse] rejects. A comma is the decimal
+  /// separator unless it groups thousands: "2,5" is 2.5 and "10,000" is 10000.
+  static double? _parseNum(String text) {
+    final typed = text.trim();
+    return double.tryParse(typed.replaceAll(',', _groupedThousands.hasMatch(typed) ? '' : '.'));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -142,8 +151,8 @@ class _GoalFormSheetState extends State<GoalFormSheet> {
   Future<void> _save() async {
     final title = _titleController.text.trim();
     if (title.isEmpty || _saving) return;
-    final current = double.tryParse(_currentController.text) ?? widget.goal?.currentValue ?? 0;
-    final target = double.tryParse(_targetController.text) ?? widget.goal?.targetValue ?? 100;
+    final current = _parseNum(_currentController.text) ?? widget.goal?.currentValue ?? 0;
+    final target = _parseNum(_targetController.text) ?? widget.goal?.targetValue ?? 100;
     setState(() {
       _saving = true;
       _saveFailed = false;
