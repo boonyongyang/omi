@@ -13,6 +13,8 @@ import pytest
 from database import conversation_batch_purge_jobs as jobs
 from database import conversation_tombstones
 from database.legal_holds import place_legal_hold
+from models.memory_evidence import MemoryEvidence
+from models.product_memory import MemoryItem
 from scripts import redrive_failed_conversation_deletes as tool
 from tests.integration.test_conversation_batch_purge_emulator import (  # noqa: F401  (pytest fixtures)
     _conversation,
@@ -69,7 +71,8 @@ def _fail_deletes(monkeypatch, route, plane, cids):  # noqa: F811
     rows = plane.client.collection('users').document(plane.uid).collection('conversations')
     for cid in cids:
         _conversation(plane, cid)
-        rows.document(cid).update({'finished_at': datetime.now(timezone.utc)})
+        now = datetime.now(timezone.utc)
+        rows.document(cid).update({'created_at': now, 'finished_at': now})
     with monkeypatch.context() as patch:
         patch.setattr(MemoryService, 'retract_conversation_memories', lost)
         patch.setattr(route.routes, 'retraction_can_be_skipped', lambda *args, **kwargs: False)
@@ -138,3 +141,56 @@ def test_a_change_between_the_last_check_and_the_commit_is_refused(
     assert 'deleted' not in row.get().to_dict()
     assert marker.get().exists is (change == 'edit')
     assert not jobs.erasure_job_ref(plane.client, plane.uid, 'raced').get().exists
+
+
+def _memory(plane, memory_id, *conversations):  # noqa: F811
+    now = datetime.now(timezone.utc)
+    evidence = [
+        MemoryEvidence(
+            evidence_id=f'{memory_id}-{index}',
+            source_type='conversation',
+            source_id=cid,
+            source_version='v1',
+            conversation_id=cid,
+            artifact_preservation='preserved',
+        )
+        for index, cid in enumerate(conversations)
+    ]
+    item = MemoryItem(
+        memory_id=memory_id,
+        uid=plane.uid,
+        version=1,
+        ledger_commit_id='synthetic-prior',
+        ledger_sequence=1,
+        tier='long_term',
+        status='active',
+        processing_state='processed',
+        content='Lives in the invented Toytown.',
+        evidence=evidence,
+        source_state='active',
+        sensitivity_labels=[],
+        visibility='private',
+        user_asserted=False,
+        captured_at=now,
+        updated_at=now,
+    ).model_dump(mode='python')
+    plane.client.collection('users').document(plane.uid).collection('memory_items').document(memory_id).set(item)
+
+
+def test_a_memory_that_another_conversation_supports_is_never_erased(plane, route, monkeypatch, check):  # noqa: F811
+    cids = ['syn-one', 'syn-two', 'syn-three']
+    _fail_deletes(monkeypatch, route, plane, cids)
+    _memory(plane, 'm-alone', 'syn-one')
+    _memory(plane, 'm-shared', 'syn-two', 'syn-kept')
+    now = datetime.now(timezone.utc)
+    source = {'evidence_id': 'e', 'source_type': 'conversation', 'source_id': 'syn-kept', 'independence_group': 'g'}
+    old = {'id': 'm-old', 'uid': plane.uid, 'content': 'Likes invented tea.', 'category': 'interesting'}
+    old |= {'created_at': now, 'updated_at': now, 'conversation_id': 'syn-three', 'evidence': [source]}
+    plane.client.collection('users').document(plane.uid).collection('memories').document('m-old').set(old)
+
+    found, digest = check(cids)[1:]
+    assert found == {'ready': 1, 'shared_memories': 2}
+    assert check(cids, '--execute', '--confirm', digest, '--limit', '5')[0] == 0
+    assert check(cids)[1] == {'accepted': 1, 'shared_memories': 2}
+    rows = plane.client.collection('users').document(plane.uid).collection('conversations')
+    assert not any('deleted' in rows.document(cid).get().to_dict() for cid in cids[1:])

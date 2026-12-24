@@ -1,6 +1,7 @@
 """The redrive tool accepts only reviewed, unchanged, permitted conversations, and never prints an id."""
 
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -9,13 +10,15 @@ import pytest
 
 from database.conversation_batch_purge_jobs import erasure_job_id
 from database.legal_holds import LegalHoldActive, LegalHoldAuthorityUnavailable
+from models.product_memory import MemoryItemStatus
 from scripts import redrive_failed_conversation_deletes as tool
 
 UID, CID = 'synthetic-owner-000000000001', 'synthetic-conversation-1'
 OTHER = 'synthetic-owner-000000000002'
 MARKED = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 REVIEWED = MARKED + timedelta(days=2)
-SPOKEN = {'finished_at': MARKED - timedelta(minutes=5)}
+SPOKEN = {'created_at': MARKED - timedelta(minutes=9), 'finished_at': MARKED - timedelta(minutes=5)}
+TASK_TIMES = ['created_at', 'updated_at', 'completed_at']
 MARKER, ROW = f'users/{UID}/deleted_conversations/{CID}', f'users/{UID}/conversations/{CID}'
 JOB = f'conversation_erasure_jobs/{erasure_job_id(UID, CID)}'
 
@@ -41,6 +44,11 @@ class FakeRef:
 
     def get(self, field_paths=None):
         data = self.store.docs.get(self.path)
+        if data is not None and field_paths is not None:  # like Firestore, only what was asked for
+            data = {name: value for name, value in data.items() if name in {path.split('.')[0] for path in field_paths}}
+            nested = {path.split('.')[1] for path in field_paths if path.startswith('structured.')}
+            if 'structured' in data:
+                data['structured'] = {name: value for name, value in data['structured'].items() if name in nested}
         before = MARKED - timedelta(days=1)
         return SimpleNamespace(
             exists=data is not None,
@@ -54,7 +62,7 @@ class FakeRef:
         return self
 
     def select(self, fields):
-        assert fields == ['created_at', 'updated_at', 'completed_at']
+        self.fields = fields
         return self
 
     def limit(self, count):
@@ -62,9 +70,9 @@ class FakeRef:
         return self
 
     def stream(self):
-        return [self.document(name).get() for name in ('t1', 't2') if f'{self.path}/{name}' in self.store.docs][
-            : self.count
-        ]
+        return [
+            self.document(name).get(self.fields) for name in ('t1', 't2') if f'{self.path}/{name}' in self.store.docs
+        ][: self.count]
 
 
 @pytest.fixture
@@ -77,6 +85,12 @@ def world(monkeypatch, tmp_path):
             raise LegalHoldActive('held')
 
     monkeypatch.setattr(tool, 'runtime_client', lambda: store)
+    canonical, history = [], []
+    monkeypatch.setattr(tool, 'live_history', lambda client, uid: list(history))
+    monkeypatch.setattr(
+        'utils.memory.product_memory_read_service.fetch_authoritative_product_memory_items_for_source',
+        lambda uid, cid, *, db_client: list(canonical),
+    )
     monkeypatch.setattr('database.account_deletion_marker.account_deletion_firestore_client', lambda: store)
     monkeypatch.setattr('database.legal_holds.assert_account_deletion_permitted', permitted)
     monkeypatch.setattr('utils.conversations.deletion_batch_purge.accepts_conversation_deletes', lambda: True)
@@ -111,7 +125,15 @@ def world(monkeypatch, tmp_path):
 
     targets()
     return SimpleNamespace(
-        store=store, held=held, accepted=accepted, write=write, targets=targets, run=run, folder=tmp_path
+        store=store,
+        held=held,
+        accepted=accepted,
+        write=write,
+        targets=targets,
+        run=run,
+        folder=tmp_path,
+        canonical=canonical,
+        history=history,
     )
 
 
@@ -144,7 +166,13 @@ def test_check_is_read_only_and_prints_no_id(world, capsys):
         ({MARKER: None}, 'no_marker'),
         ({MARKER: {'deleted_at': MARKED + timedelta(seconds=1)}}, 'marker_changed'),
         ({f'account_deletions/{UID}': {'wipe_status': 'pending_deletion'}}, 'account_deletion'),
+        ({f'account_deletions/{UID}': {'wipe_status': 'in_progress'}}, 'account_deletion'),
+        ({f'account_deletions/{UID}': {'wipe_status': 'an-unknown-value'}}, 'account_deletion'),
         ({f'account_deletions/{UID}': {'wipe_status': 'cancelled'}}, 'ready'),
+        (
+            {ROW: {**SPOKEN, 'structured': {'events': [{'created': False}], 'action_items': [{'completed': True}]}}},
+            'ready',
+        ),
     ],
 )
 def test_only_an_untouched_failed_delete_is_ready(world, capsys, docs, expected):
@@ -154,6 +182,12 @@ def test_only_an_untouched_failed_delete_is_ready(world, capsys, docs, expected)
 
 
 TASK = f'users/{UID}/action_items/t1'
+# Written out here, so a field that leaves the shared list fails.
+EDITS = [
+    *('user_title', 'user_overview', 'user_corrections', 'has_transcript_corrections', 'transcript_correction_overlay'),
+    *('manual_speaker_assignments', 'starred', 'folder_user_set', 'photos', 'has_photos', 'sync_relevance_user_kept'),
+    *('v3_claims_transferred_to', 'user_action_items_revision', 'user_events_revision', 'updated_at'),
+]
 LATER = MARKED + timedelta(microseconds=1)
 COPIED = tool.DATABASE_COPY_ENDED - timedelta(days=3)
 
@@ -162,10 +196,14 @@ COPIED = tool.DATABASE_COPY_ENDED - timedelta(days=3)
     'docs, written',
     [
         ({}, {ROW: LATER}),
-        ({ROW: {'finished_at': LATER}}, {}),
+        ({ROW: {**SPOKEN, 'finished_at': LATER}}, {}),
+        ({ROW: {**SPOKEN, 'created_at': LATER}}, {}),
+        ({ROW: {'finished_at': SPOKEN['finished_at']}}, {}),
         ({ROW: {}}, {}),
+        ({ROW: {**SPOKEN, 'structured': {'events': [{'created': False}, {'created': True}]}}}, {}),
+        *[({ROW: {**SPOKEN, 'structured': {'action_items': [{}, {name: LATER}]}}}, {}) for name in TASK_TIMES],
         ({ROW: {**SPOKEN, 'visibility': 'shared'}}, {}),
-        *[({ROW: {**SPOKEN, name: 'set'}}, {}) for name in tool.OWN_EDITS],
+        *[({ROW: {**SPOKEN, name: 'set'}}, {}) for name in EDITS],
         ({TASK: {}}, {TASK: LATER}),
         ({TASK: {'created_at': MARKED - timedelta(days=1), 'updated_at': LATER}}, {}),
         ({TASK: {'completed_at': LATER}}, {}),
@@ -195,7 +233,7 @@ def test_the_database_copy_is_not_a_change_but_a_write_after_it_is(world, capsys
     world.store.docs.update(
         {
             MARKER: {'deleted_at': marked},
-            ROW: {'finished_at': marked, 'visibility': 'private', 'starred': False},
+            ROW: {'created_at': marked, 'finished_at': marked, 'visibility': 'private', 'starred': False},
             TASK: {},
         }
     )
@@ -207,13 +245,86 @@ def test_the_database_copy_is_not_a_change_but_a_write_after_it_is(world, capsys
     world.store.written[ROW] = COPIED + timedelta(seconds=1)
     world.run()
     assert states(capsys) == {'used_after_request': 1}
+    # One single write after the copy is a row that came back, not a copied one.
+    world.store.created[ROW] = world.store.written[ROW] = tool.DATABASE_COPY_ENDED + timedelta(microseconds=1)
+    world.run()
+    assert states(capsys) == {'used_after_request': 1}
 
 
-def test_too_many_tasks_stop_the_check(world, monkeypatch, capsys):
+def item(name, *sources, status=MemoryItemStatus.active):
+    evidence = [SimpleNamespace(source_id=source, conversation_id=None) for source in sources]
+    return SimpleNamespace(memory_id=name, status=status, evidence=evidence)
+
+
+def old(name, conversation, *sources):
+    evidence = [SimpleNamespace(source_type=kind, source_id=source) for kind, source in sources]
+    return SimpleNamespace(memory=SimpleNamespace(id=name, conversation_id=conversation, evidence=evidence))
+
+
+@pytest.mark.parametrize(
+    'canonical, history, only, shared',
+    [
+        ([], [], 0, 0),
+        ([item('m1', CID)], [], 1, 0),
+        ([item('m1', CID, CID)], [old('m2', CID)], 2, 0),
+        ([item('m1', CID, 'another-conversation')], [], 0, 1),
+        ([item('m1', CID, None)], [], 0, 1),
+        ([item('m1', CID, 'another-conversation', status=MemoryItemStatus.tombstoned)], [], 0, 0),
+        ([], [old('m1', 'another-conversation', ('conversation', CID))], 0, 1),
+        ([], [old('m1', CID, ('conversation', CID), ('manual', None))], 0, 1),
+        ([], [old('m1', 'another-conversation', ('conversation', 'another-conversation'))], 0, 0),
+        ([item('m1', CID)], [old('m1', CID, ('conversation', 'another-conversation'))], 0, 1),
+    ],
+)
+def test_a_memory_with_other_sources_keeps_the_conversation(world, capsys, canonical, history, only, shared):
+    world.canonical += canonical
+    world.history += history
+    world.targets({'cleared': sorted(tool.CLEARABLE)})
+    assert world.run() == 0
+    out = capsys.readouterr().out
+    assert f'memories_only_here={only} memories_with_other_sources={shared} in={min(shared, 1)}' in out
+    assert ('"shared_memories": 1' in out) is bool(shared) and ('"ready": 1' in out) is not bool(shared)
+    assert world.run('--execute', '--confirm', out.split('digest=')[1].split()[0]) == (1 if shared else 0)
+    assert len(world.accepted) == (0 if shared else 1)
+
+
+def test_a_source_added_after_the_check_stops_the_run(world, monkeypatch, capsys):
+    world.run()
+    confirm = digest(capsys)
+    reads = iter([[], [old('m1', CID, ('conversation', 'another-conversation'))]])
+    monkeypatch.setattr(tool, 'live_history', lambda client, uid: next(reads))
+    assert world.run('--execute', '--confirm', confirm) == 2
+    assert world.accepted == [] and 'shared_memories' in capsys.readouterr().err
+
+
+def test_a_reader_that_logs_ids_stays_silent_and_logging_comes_back(world, monkeypatch, caplog):
+    def noisy(client, uid):
+        logging.getLogger('utils.memory').warning('skipping uid=%s', uid)
+        return []
+
+    noisy(None, UID)
+    assert len(caplog.records) == 1
+    monkeypatch.setattr(tool, 'live_history', noisy)
+    assert world.run() == 0
+    assert len(caplog.records) == 1
+    noisy(None, UID)
+    assert len(caplog.records) == 2
+
+
+def test_too_many_tasks_hold_back_only_that_conversation(world, monkeypatch, capsys):
     monkeypatch.setattr(tool, 'TASK_LIMIT', 1)
-    world.store.docs[TASK] = {}
-    assert world.run() == 2
-    assert 'too many tasks' in capsys.readouterr().err
+    world.store.docs.update(
+        {
+            TASK: {},
+            f'users/{OTHER}/conversations/{CID}': SPOKEN,
+            f'users/{OTHER}/deleted_conversations/{CID}': {'deleted_at': MARKED},
+        }
+    )
+    world.write('exclusions.csv', 'synthetic-owner-000000000009')
+    world.write('protected.json', 'synthetic-owner-000000000009')
+    world.targets({'cleared': sorted(tool.CLEARABLE)}, {'uid': OTHER})
+    assert world.run() == 0
+    assert states(capsys) == {'too_many_tasks': 1, 'ready': 1}
 
 
 @pytest.mark.parametrize('form', ['uid_{}', '{}_dispute', 'dispute-{}', '{}-2026', '"{}"', '{}'])
@@ -233,6 +344,10 @@ def test_exclusion_can_be_cleared_and_protection_cannot(world, capsys):
     world.targets({'cleared': ['excluded']})
     world.run()
     assert states(capsys) == {'ready': 1}
+    world.store.docs[ROW] = {**SPOKEN, 'starred': True}
+    world.run()
+    assert states(capsys) == {'used_after_request': 1}
+    world.store.docs[ROW] = SPOKEN
     world.write('protected.json', json.dumps([UID]))
     world.run()
     assert states(capsys) == {'protected': 1}
@@ -354,7 +469,14 @@ def test_a_stopped_read_prints_no_id(world, capsys, monkeypatch, error, text):
 
 
 def test_wrong_arguments_are_not_repeated(world, capsys):
-    for extra in (['--uid', UID], ['--limit', UID]):
+    for extra in (
+        ['--uid', UID],
+        ['--limit', UID],
+        ['--limit', '-1'],
+        ['--limit', '0'],
+        ['--pause', '-1'],
+        ['--pause', 'nan'],
+    ):
         with pytest.raises(SystemExit) as stopped:
             world.run(*extra)
         assert stopped.value.code == 2 and UID not in capsys.readouterr().err
@@ -380,6 +502,9 @@ def test_unsafe_input_files_are_refused(world):
         os.utime(world.folder / 'exclusions.csv', (moment, moment))
         assert world.run() == 2
     world.write('exclusions.csv', OTHER)
+    for bad in ({'note': 'x'}, {'marked_at': '2026-12-20T12:00:00'}, {'reviewed_at': '2026-12-22T12:00:00'}):
+        world.targets(bad)
+        assert world.run() == 2
     world.targets({}, {})
     assert world.run() == 2
     world.targets({'reviewed_at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()})
