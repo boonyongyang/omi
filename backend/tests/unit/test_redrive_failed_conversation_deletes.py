@@ -1,0 +1,232 @@
+"""The redrive tool accepts only reviewed, unchanged, permitted conversations, and never prints an id."""
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from database.conversation_batch_purge_jobs import erasure_job_id
+from database.legal_holds import LegalHoldActive
+from scripts import redrive_failed_conversation_deletes as tool
+
+UID, CID = 'synthetic-owner-000000000001', 'synthetic-conversation-1'
+OTHER = 'synthetic-owner-000000000002'
+MARKED = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+MARKER, ROW = f'users/{UID}/deleted_conversations/{CID}', f'users/{UID}/conversations/{CID}'
+JOB = f'conversation_erasure_jobs/{erasure_job_id(UID, CID)}'
+
+
+class FakeStore:
+    project, _database = 'demo-redrive', '(default)'
+
+    def __init__(self, docs):
+        self.docs, self.written = docs, {}
+
+    def collection(self, name):
+        return FakeRef(self, name)
+
+
+class FakeRef:
+    def __init__(self, store, path):
+        self.store, self.path = store, path
+
+    def document(self, name):
+        return FakeRef(self.store, f'{self.path}/{name}')
+
+    collection = document
+
+    def get(self, field_paths=None):
+        data = self.store.docs.get(self.path)
+        return SimpleNamespace(
+            exists=data is not None,
+            to_dict=lambda: data,
+            update_time=self.store.written.get(self.path, MARKED - timedelta(days=1)),
+        )
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    store = FakeStore({MARKER: {'deleted_at': MARKED}, ROW: {}})
+    held, accepted = set(), []
+
+    def permitted(uid):
+        if uid in held:
+            raise LegalHoldActive('held')
+
+    monkeypatch.setattr(tool, 'runtime_client', lambda: store)
+    monkeypatch.setattr('database.legal_holds.assert_account_deletion_permitted', permitted)
+    monkeypatch.setattr('utils.conversations.deletion_batch_purge.accepts_conversation_deletes', lambda: True)
+    monkeypatch.setattr(
+        'database.conversation_tombstones.accept_deletion',
+        lambda uid, cid, *, expected_exists: accepted.append((uid, cid, expected_exists)),
+    )
+
+    def write(name, text, mode=0o600):
+        path = tmp_path / name
+        path.write_text(text)
+        path.chmod(mode)
+        return str(path)
+
+    def targets(*changes):
+        base = {'uid': UID, 'conversation_id': CID, 'marked_at': MARKED.isoformat(), 'mode': 'cascade', 'cleared': []}
+        return write('targets.json', json.dumps([{**base, **change} for change in changes or ({},)]))
+
+    write('exclusions.csv', f'uid,reason\n{OTHER},dispute\n')
+    write('protected.json', json.dumps({'accounts': {OTHER: 1}}))
+
+    def run(*extra):
+        lists = ['--exclusions', str(tmp_path / 'exclusions.csv'), '--protected', str(tmp_path / 'protected.json')]
+        return tool.main(['--targets', str(tmp_path / 'targets.json'), *lists, *extra])
+
+    targets()
+    return SimpleNamespace(
+        store=store, held=held, accepted=accepted, write=write, targets=targets, run=run, folder=tmp_path
+    )
+
+
+def digest(capsys):
+    return capsys.readouterr().out.split('digest=')[1].split()[0]
+
+
+def states(capsys):
+    return json.loads('{' + capsys.readouterr().out.split('{', 1)[1])
+
+
+def test_check_is_read_only_and_prints_no_id(world, capsys):
+    assert world.run() == 0
+    out = capsys.readouterr().out
+    assert '{"ready": 1}' in out and 'people=1' in out
+    assert UID not in out and CID not in out
+    assert world.accepted == []
+
+
+@pytest.mark.parametrize(
+    'docs, expected',
+    [
+        ({ROW: None}, 'erased'),
+        ({ROW: None, JOB: {}}, 'erased_job_open'),
+        ({ROW: {'deleted': True}, JOB: {}}, 'accepted'),
+        ({ROW: {'deleted': True}}, 'accepted_without_job'),
+        ({ROW: {'sync_merged_into': 'survivor'}}, 'merged'),
+        ({JOB: {}}, 'job_already_owed'),
+        ({MARKER: None}, 'no_marker'),
+        ({MARKER: {'deleted_at': MARKED + timedelta(seconds=1)}}, 'marker_changed'),
+        ({f'account_deletions/{UID}': {'wipe_status': 'pending_deletion'}}, 'account_deletion'),
+        ({f'account_deletions/{UID}': {'wipe_status': 'cancelled'}}, 'ready'),
+    ],
+)
+def test_only_an_untouched_failed_delete_is_ready(world, capsys, docs, expected):
+    world.store.docs.update(docs)
+    assert world.run() == 0
+    assert states(capsys) == {expected: 1}
+
+
+def test_a_later_write_needs_a_decision_for_that_conversation(world, capsys):
+    world.store.written[ROW] = MARKED + timedelta(microseconds=1)
+    world.run()
+    assert states(capsys) == {'changed_since': 1}
+    world.targets({'cleared': ['changed_since']})
+    world.run()
+    assert states(capsys) == {'ready': 1}
+
+
+def test_exclusion_can_be_cleared_and_protection_cannot(world, capsys):
+    world.write('exclusions.csv', f'{UID}\n{OTHER}\n')
+    world.run()
+    assert states(capsys) == {'excluded': 1}
+    world.targets({'cleared': ['excluded']})
+    world.run()
+    assert states(capsys) == {'ready': 1}
+    world.write('protected.json', json.dumps([UID]))
+    world.run()
+    assert states(capsys) == {'protected': 1}
+    world.targets({'cleared': ['protected']})
+    assert world.run() == 2
+
+
+def test_hold_and_unproven_mode_are_not_ready(world, capsys):
+    world.targets({'mode': 'unknown'})
+    world.run()
+    assert states(capsys) == {'unknown_mode': 1}
+    world.held.add(UID)
+    world.run()
+    assert states(capsys) == {'held': 1}
+
+
+def test_execute_needs_the_digest_of_the_same_list(world, capsys):
+    world.run()
+    confirmed = digest(capsys)
+    assert world.run('--execute') == 2
+    world.targets({'cleared': ['changed_since']})
+    assert world.run('--execute', '--confirm', confirmed) == 2
+    assert world.accepted == []
+    world.targets()
+    assert world.run('--execute', '--confirm', confirmed) == 0
+    assert world.accepted == [(UID, CID, True)]
+
+
+def test_execute_accepts_one_by_default_and_skips_the_rest(world, capsys):
+    second = f'users/{UID}/conversations/second'
+    world.store.docs.update({second: {}, f'users/{UID}/deleted_conversations/second': {'deleted_at': MARKED}})
+    world.store.docs[f'users/{UID}/conversations/third'] = {'sync_merged_into': 'survivor'}
+    world.targets({'conversation_id': 'third'}, {}, {'conversation_id': 'second'})
+    world.run()
+    confirmed = digest(capsys)
+    assert world.run('--execute', '--confirm', confirmed) == 0
+    assert world.accepted == [(UID, CID, True)]
+
+
+def test_execute_stops_when_a_conversation_changes_after_the_check(world, capsys, monkeypatch):
+    world.run()
+    confirmed = digest(capsys)
+    answers = iter(['ready', 'held'])
+    monkeypatch.setattr(tool, 'state', lambda *args: next(answers))
+    assert world.run('--execute', '--confirm', confirmed) == 2
+    assert world.accepted == []
+
+
+def test_execute_stops_at_the_first_failure_without_its_text(world, capsys, monkeypatch):
+    def fail(uid, cid, *, expected_exists):
+        raise RuntimeError(f'{uid} {cid}')
+
+    monkeypatch.setattr('database.conversation_tombstones.accept_deletion', fail)
+    world.run()
+    confirmed = digest(capsys)
+    assert world.run('--execute', '--confirm', confirmed) == 2
+    printed = capsys.readouterr()
+    assert 'RuntimeError; accepted=0' in printed.err
+    assert UID not in printed.out + printed.err and CID not in printed.out + printed.err
+
+
+def test_a_failed_read_prints_only_its_type(world, capsys, monkeypatch):
+    def fail(*args):
+        raise ConnectionError(ROW)
+
+    monkeypatch.setattr(tool, 'state', fail)
+    assert world.run() == 2
+    assert capsys.readouterr().err == 'failed: ConnectionError\n'
+
+
+def test_execute_refuses_a_runtime_that_cannot_dispatch(world, capsys, monkeypatch):
+    monkeypatch.setattr('utils.conversations.deletion_batch_purge.accepts_conversation_deletes', lambda: False)
+    world.run()
+    confirmed = digest(capsys)
+    assert world.run('--execute', '--confirm', confirmed) == 2
+    assert world.accepted == []
+
+
+def test_unsafe_input_files_are_refused(world):
+    os.chmod(world.folder / 'targets.json', 0o644)
+    assert world.run() == 2
+    world.targets()
+    world.write('protected.json', '{}')
+    assert world.run() == 2
+    world.write('protected.json', OTHER)
+    old = (datetime.now(timezone.utc) - timedelta(hours=25)).timestamp()
+    os.utime(world.folder / 'exclusions.csv', (old, old))
+    assert world.run() == 2
+    world.write('exclusions.csv', OTHER)
+    world.targets({}, {})
+    assert world.run() == 2
