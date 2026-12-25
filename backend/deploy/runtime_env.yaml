@@ -5064,6 +5064,9 @@ environments:
             GOOGLE_MAPS_API_KEY:
               secret: GOOGLE_MAPS_API_KEY
               version: latest
+            POSTHOG_PERSON_ERASE_API_KEY:
+              secret: POSTHOG_PERSON_ERASE_API_KEY
+              version: '1'
             RECORD_WAL_RETAIN_ORIGINAL_OWNER_KEY:
               secret: RECORD_WAL_ROLLOVER_S1_OWNER_KEY
               version: '2'

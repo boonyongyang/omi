@@ -8,6 +8,7 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 import pytest
 
+from database import account_deletion_analytics as analytics_db
 from database import account_deletion_recheck as recheck_db
 from database import account_deletion_transitions as transitions
 from database._client import delete_collection_recursive
@@ -58,6 +59,34 @@ def test_mark_wipe_completed_atomically_arms_t7_and_clears_stale_checks(client):
     assert stored['post_delete_t7_due_at'] == stored['wipe_completed_at'] + recheck_db.POST_DELETE_RECHECK_DELAY
     assert 'post_delete_t0_check' not in stored
     assert 'post_delete_t7_check' not in stored
+
+
+def test_only_a_wipe_that_completes_now_is_due_for_the_analytics_erase(client):
+    markers = client.collection('account_deletions')
+    markers.document('completed-before').set({'wipe_status': 'completed', 'wipe_completed_at': NOW})
+    for uid in ('first', 'second'):
+        markers.document(uid).set({'wipe_status': 'running'})
+        transitions.mark_wipe_completed(client.transaction(), markers.document(uid), operation_id=f'complete-{uid}')
+
+    def due(**kwargs):
+        return analytics_db.list_due_analytics_erases(10, firestore_client=client, **kwargs)
+
+    first, second = due()
+    assert (first['uid'], second['uid']) == ('first', 'second')
+    assert [row['uid'] for row in due(after=first['analytics_erase_due_at'])] == ['second']
+
+    assert analytics_db.record_analytics_erase(first, 1, firestore_client=client) is False
+    analytics_db.stop_analytics_erase(second, firestore_client=client)
+    assert due() == []
+    assert 'analytics_erase_due_at' not in markers.document('second').get().to_dict()
+
+    a_week_later = datetime.now(timezone.utc) + analytics_db.ANALYTICS_ERASE_REPEAT_AFTER
+    [again] = due(now=a_week_later)
+    # The first copy of the row is out of date and must not move the schedule.
+    analytics_db.stop_analytics_erase(first, firestore_client=client)
+    assert due(now=a_week_later) == [again]
+    assert analytics_db.record_analytics_erase(again, 0, firestore_client=client) is True
+    assert due(now=a_week_later) == []
 
 
 def test_deferred_t7_row_yields_to_newer_due_rows(client):
