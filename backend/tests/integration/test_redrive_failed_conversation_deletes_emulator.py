@@ -4,14 +4,14 @@ Real route, account gate, transactions, legal hold and runner on the Firestore e
 ``test_conversation_batch_purge_emulator.py`` says.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 from fastapi.testclient import TestClient
 import pytest
 
 from database import conversation_batch_purge_jobs as jobs
-from database import conversation_tombstones, memories
+from database import conversation_tombstones, conversations_v3, memories, processing_attention
 from database.legal_holds import place_legal_hold
 from models.memory_evidence import MemoryEvidence
 from models.product_memory import MemoryItem
@@ -39,7 +39,7 @@ def check(plane, tmp_path, capsys):  # noqa: F811
 
     reviewed = {}
 
-    def run(cids, *extra):
+    def run(cids, *extra, cleared=(), account=plane.uid):
         reviewed_at = reviewed.setdefault(tuple(cids), datetime.now(timezone.utc).isoformat())
         user = plane.client.collection('users').document(plane.uid)
         targets = [
@@ -49,11 +49,13 @@ def check(plane, tmp_path, capsys):  # noqa: F811
                 'marked_at': user.collection('deleted_conversations').document(cid).get().get('deleted_at').isoformat(),
                 'reviewed_at': reviewed_at,
                 'mode': 'cascade',
-                'cleared': [],
+                'cleared': list(cleared),
             }
             for cid in cids
         ]
         lists = ['--exclusions', write('exclusions', NEIGHBOUR), '--protected', write('protected', NEIGHBOUR)]
+        lists += ['--exclusion-ids', '1', '--protected-ids', '1']
+        lists += ['--cleared-accounts', write('cleared', f'{account}\n'), '--cleared-account-ids', '1']
         code = tool.main(['--targets', write('targets', json.dumps(targets)), *lists, *extra])
         out = capsys.readouterr()
         assert plane.uid not in out.out + out.err and not any(cid in out.out + out.err for cid in cids)
@@ -63,7 +65,7 @@ def check(plane, tmp_path, capsys):  # noqa: F811
     return run
 
 
-def _fail_deletes(monkeypatch, route, plane, cids):  # noqa: F811
+def _fail_deletes(monkeypatch, route, plane, cids, **fields):  # noqa: F811
     """The production shape: the marker commits, then memory retraction fails and the request answers an error."""
 
     def lost(*args, **kwargs):
@@ -73,7 +75,7 @@ def _fail_deletes(monkeypatch, route, plane, cids):  # noqa: F811
     for cid in cids:
         _conversation(plane, cid)
         now = datetime.now(timezone.utc)
-        rows.document(cid).update({'created_at': now, 'finished_at': now})
+        rows.document(cid).update({'created_at': now, 'finished_at': now, **fields})
     with monkeypatch.context() as patch:
         patch.setattr(MemoryService, 'retract_conversation_memories', lost)
         patch.setattr(route.routes, 'retraction_can_be_skipped', lambda *args, **kwargs: False)
@@ -104,6 +106,21 @@ def test_a_failed_delete_is_accepted_then_erased_by_the_runner(plane, route, mon
     assert _drain_erasures(monkeypatch, route) == ['erased', 'erased']
     assert check(cids)[1] == {'erased': 2}
     assert [row.id for row in rows.stream()] == ['kept']
+
+
+def test_an_account_that_nobody_cleared_is_skipped(plane, route, monkeypatch, check):  # noqa: F811
+    _fail_deletes(monkeypatch, route, plane, ['syn-waiting'])
+    row = plane.client.collection('users').document(plane.uid).collection('conversations').document('syn-waiting')
+    before = row.get()
+    found, digest = check(['syn-waiting'], account=NEIGHBOUR)[1:]
+    assert found == {'account_not_cleared': 1}
+    assert check(['syn-waiting'], '--execute', '--confirm', digest, account=NEIGHBOUR)[0] == 1
+    assert row.get().update_time == before.update_time
+    assert _drain_erasures(monkeypatch, route) == []
+    found, digest = check(['syn-waiting'])[1:]
+    assert found == {'ready': 1}
+    assert check(['syn-waiting'], '--execute', '--confirm', digest)[0] == 0
+    assert _drain_erasures(monkeypatch, route) == ['erased']
 
 
 def test_use_after_the_request_and_a_later_hold_both_stop_the_erasure(plane, route, monkeypatch, check):  # noqa: F811
@@ -220,8 +237,12 @@ def test_a_memory_that_another_conversation_supports_is_never_erased(plane, rout
     assert not any('deleted' in rows.document(cid).get().to_dict() for cid in cids[1:])
 
 
-def test_the_ordinary_delete_stops_half_way_on_a_shared_canonical_memory(plane, route, check):  # noqa: F811
+def test_the_ordinary_delete_stops_half_way_on_a_shared_canonical_memory(
+    plane, route, monkeypatch, check  # noqa: F811
+):
     """The older store erases such a memory with the first conversation; the canonical one refuses the whole delete."""
+    for name in ('TYPESENSE_HOST', 'TYPESENSE_API_KEY'):  # the ordinary delete would call a real search index
+        monkeypatch.delenv(name, raising=False)
     for cid in ('syn-new-a', 'syn-new-b', 'syn-old-a', 'syn-old-b'):
         _conversation(plane, cid)
     _memory(plane, 'm-new', 'syn-new-a', 'syn-new-b')
@@ -269,3 +290,78 @@ def test_a_conversation_that_took_over_other_recordings_is_left_alone(plane, rou
     assert _drain_erasures(monkeypatch, route) == ['erased']
     assert user.collection('conversations').document('syn-survivor').get().exists
     assert user.collection('memories').document('m-donor').get().exists
+
+
+def test_a_new_summary_after_the_request_is_a_sign_of_use(plane, route, monkeypatch, check):  # noqa: F811
+    """The claim is the only trace here, as after the database copy reset the time of the row."""
+    cids = ['syn-again', 'syn-before']
+    _fail_deletes(monkeypatch, route, plane, cids)
+    processing_attention.claim(plane.uid, 'syn-before', restart_succeeded=True)
+    _ask_again(plane, *cids)
+    assert check(cids)[1] == {'ready': 2}
+    processing_attention.claim(plane.uid, 'syn-again', restart_succeeded=True)
+    assert check(cids)[1] == {'changed_since_review': 1, 'ready': 1}
+    assert check(cids[::-1])[1] == {'used_after_request': 1, 'reprocessed': 1, 'ready': 1}
+    assert check(cids[::-1], cleared=['reprocessed'])[1] == {'ready': 2}
+
+
+def _claims(start, *cids):
+    """Each conversation claims two minutes of a recording, and shares one of them with the next."""
+    minute = timedelta(minutes=1)
+    return [
+        {'conversation_id': cid, 'start': start + index * minute, 'end': start + (index + 2) * minute}
+        for index, cid in enumerate(cids)
+    ]
+
+
+def test_a_recording_that_a_kept_card_plays_is_left_alone(plane, route, monkeypatch, check):  # noqa: F811
+    claims = _claims(datetime.now(timezone.utc), 'syn-card')
+    _fail_deletes(monkeypatch, route, plane, ['syn-recording'], recording=True, claims=claims)
+    _fail_deletes(monkeypatch, route, plane, ['syn-ready'])
+    cids = ['syn-recording', 'syn-ready']
+    found, digest = check(cids, cleared=sorted(tool.CLEARABLE))[1:]
+    assert found == {'feeds_other_conversations': 1, 'ready': 1}
+    execute = ('--execute', '--confirm', digest, '--limit', '5')
+    assert check(cids, *execute, cleared=sorted(tool.CLEARABLE))[0] == 0
+    assert _drain_erasures(monkeypatch, route) == ['erased']
+    rows = plane.client.collection('users').document(plane.uid).collection('conversations')
+    assert [row.id for row in rows.stream()] == ['syn-recording']
+    assert rows.document('syn-recording').get().get('claims') == claims
+
+
+@pytest.mark.parametrize('released', [True, False])
+def test_a_v3_card_gives_up_only_its_own_part_of_a_shared_recording(
+    plane, route, monkeypatch, check, released  # noqa: F811
+):
+    """The failed request releases the claims of the card first, or stops before that. The end is the same."""
+    start = datetime.now(timezone.utc) - timedelta(minutes=9)
+    rows = plane.client.collection('users').document(plane.uid).collection('conversations')
+    claims = _claims(start, 'syn-card', 'syn-kept')
+    recordings = {
+        rid: {'recording': True, 'status': 'completed', 'claims': claims[:count]}
+        for rid, count in (('syn-shared', 2), ('syn-alone', 1))
+    }
+    for rid, recording in recordings.items():
+        rows.document(rid).set(recording)
+    kept = {'v3_derived': True, 'v3_recording_ids': ['syn-shared'], 'finished_at': claims[1]['end']}
+    rows.document('syn-kept').set(kept)
+    times = {'started_at': claims[0]['start'], 'finished_at': claims[0]['end']}
+    _fail_deletes(monkeypatch, route, plane, ['syn-card'], v3_derived=True, v3_recording_ids=list(recordings), **times)
+    assert rows.document('syn-shared').get().get('claims') == claims[1:]
+    if not released:
+        for rid, recording in recordings.items():
+            rows.document(rid).set(recording)
+
+    found, digest = check(['syn-card'])[1:]
+    assert found == {'ready': 1}
+    assert check(['syn-card'], '--execute', '--confirm', digest)[0] == 0
+    assert _drain_erasures(monkeypatch, route) == ['erased']
+    shared, alone = (rows.document(rid).get().to_dict() for rid in recordings)
+    assert shared['claims'] == claims[1:] and alone['claims'] == []
+    own = {'conversation_id': 'syn-card', 'start': claims[0]['start'], 'end': claims[1]['start']}
+    assert shared['deleted_spans'] == [own]
+    assert rows.document('syn-kept').get(field_paths=list(kept)).to_dict() == kept
+    assert not rows.document('syn-card').get().exists
+    # Only the recording that no card uses any more loses its audio.
+    assert conversations_v3.claim_audio_purge(plane.uid, 'syn-shared') is False
+    assert conversations_v3.claim_audio_purge(plane.uid, 'syn-alone')
