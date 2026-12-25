@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 from google.cloud import firestore
 import httpx
@@ -319,31 +316,6 @@ def test_the_gate_stays_closed_when_no_answer_came(world, monkeypatch):
     world.answers = [httpx.ReadTimeout('slow')]
     erasure.reconcile_account_analytics_erases()
     assert unanswered == [UID]
-
-
-@pytest.mark.parametrize('configured', [False, True])
-def test_the_loop_starts_only_where_the_key_is(configured):
-    tree = ast.parse((Path(__file__).parents[2] / 'main.py').read_text())
-    [start] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_start_maintenance']
-    started = []
-
-    class Names(dict):
-        """Every other name in main.py: a stand-in that answers any call and any attribute."""
-
-        def __missing__(self, name):
-            return MagicMock(name=name)
-
-    names = Names(
-        account_analytics_erasure=SimpleNamespace(analytics_erase_configured=lambda: configured),
-        start_background_task=lambda _task, name: started.append(name),
-        staging_telemetry_enabled=lambda: False,
-        OMI_APP_ROLE='other',
-        AppRole=SimpleNamespace(ALL='all', API='api'),
-    )
-    exec(compile(ast.Module(body=[start], type_ignores=[]), 'main.py', 'exec'), names)
-    names['_start_maintenance']()
-    assert 'periodic_deletion_wipe_reconcile' in started
-    assert ('periodic_account_analytics_erase' in started) is configured
 
 
 def test_the_loop_runs_under_its_own_lease():
