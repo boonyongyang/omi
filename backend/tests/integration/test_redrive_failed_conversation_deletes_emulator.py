@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from database import conversation_batch_purge_jobs as jobs
-from database import conversation_tombstones
+from database import conversation_tombstones, memories
 from database.legal_holds import place_legal_hold
 from models.memory_evidence import MemoryEvidence
 from models.product_memory import MemoryItem
@@ -22,6 +22,7 @@ from tests.integration.test_conversation_batch_purge_emulator import (  # noqa: 
     plane,
     route,
 )
+from utils.memory.canonical_memory_adapter import _ensure_control_state, update_canonical_memory_content
 from utils.memory.memory_service import MemoryService
 
 pytestmark = pytest.mark.integration
@@ -56,8 +57,8 @@ def check(plane, tmp_path, capsys):  # noqa: F811
         code = tool.main(['--targets', write('targets', json.dumps(targets)), *lists, *extra])
         out = capsys.readouterr()
         assert plane.uid not in out.out + out.err and not any(cid in out.out + out.err for cid in cids)
-        found = json.loads('{' + out.out.split('{', 1)[1].split('}')[0] + '}')
-        return code, found, out.out.split('digest=')[1].split()[0]
+        states, signs = (json.loads(out.out.split(f'{name}=')[1].splitlines()[0]) for name in ('states', 'signs'))
+        return code, states | signs, out.out.split('digest=')[1].split()[0]
 
     return run
 
@@ -94,8 +95,10 @@ def test_a_failed_delete_is_accepted_then_erased_by_the_runner(plane, route, mon
     assert not any('deleted' in rows.document(cid).get().to_dict() for cid in cids)
 
     assert check(cids, '--execute', '--confirm', digest)[0] == 0  # one conversation by default
-    assert check(cids)[1] == {'accepted': 1, 'ready': 1}
-    assert check(cids, '--execute', '--confirm', digest, '--limit', '5')[0] == 0
+    found, second = check(cids)[1:]
+    assert found == {'accepted': 1, 'ready': 1}
+    assert check(cids, '--execute', '--confirm', digest, '--limit', '5')[0] == 2  # the first check is used up
+    assert check(cids, '--execute', '--confirm', second, '--limit', '5')[0] == 0
     assert check(cids)[1] == {'accepted': 2}
 
     assert _drain_erasures(monkeypatch, route) == ['erased', 'erased']
@@ -104,15 +107,15 @@ def test_a_failed_delete_is_accepted_then_erased_by_the_runner(plane, route, mon
 
 
 def test_use_after_the_request_and_a_later_hold_both_stop_the_erasure(plane, route, monkeypatch, check):  # noqa: F811
-    cids = ['edited', 'task', 'held']
+    cids = ['syn-edited', 'syn-task', 'syn-held']
     _fail_deletes(monkeypatch, route, plane, cids)
     user = plane.client.collection('users').document(plane.uid)
     rows = user.collection('conversations')
-    rows.document('edited').update({'structured': {'title': 'renamed by the person'}})
-    user.collection('action_items').document('new').set({'conversation_id': 'task', 'description': 'added later'})
+    rows.document('syn-edited').update({'structured': {'title': 'renamed by the person'}})
+    user.collection('action_items').document('new').set({'conversation_id': 'syn-task', 'description': 'added later'})
 
     found, digest = check(cids)[1:]
-    assert found == {'used_after_request': 2, 'ready': 1}
+    assert found == {'used_after_request': 2, 'ready': 1, 'row_written': 1, 'task_changed': 1}
     assert check(cids, '--execute', '--confirm', digest, '--limit', '5')[0] == 0
 
     # A hold that lands after the acceptance is checked again by the runner, before anything is erased.
@@ -145,6 +148,8 @@ def test_a_change_between_the_last_check_and_the_commit_is_refused(
 
 def _memory(plane, memory_id, *conversations):  # noqa: F811
     now = datetime.now(timezone.utc)
+    generation = _ensure_control_state(plane.uid, db_client=plane.client).account_generation
+    user = plane.client.collection('users').document(plane.uid)
     evidence = [
         MemoryEvidence(
             evidence_id=f'{memory_id}-{index}',
@@ -162,6 +167,7 @@ def _memory(plane, memory_id, *conversations):  # noqa: F811
         version=1,
         ledger_commit_id='synthetic-prior',
         ledger_sequence=1,
+        account_generation=generation,
         tier='long_term',
         status='active',
         processing_state='processed',
@@ -174,7 +180,28 @@ def _memory(plane, memory_id, *conversations):  # noqa: F811
         captured_at=now,
         updated_at=now,
     ).model_dump(mode='python')
-    plane.client.collection('users').document(plane.uid).collection('memory_items').document(memory_id).set(item)
+    user.collection('memory_items').document(memory_id).set(item)
+    for source in item['evidence']:
+        row = {**source, 'uid': plane.uid, 'account_generation': generation}
+        user.collection('memory_evidence').document(source['evidence_id']).set(row)
+
+
+def _old_memory(plane, memory_id, conversation, *sources):  # noqa: F811
+    now = datetime.now(timezone.utc)
+    evidence = [
+        {'evidence_id': cid, 'source_type': 'conversation', 'source_id': cid, 'independence_group': cid}
+        for cid in sources
+    ]
+    row = {'id': memory_id, 'uid': plane.uid, 'content': 'Likes invented tea.', 'category': 'interesting'}
+    row |= {'created_at': now, 'updated_at': now, 'conversation_id': conversation, 'evidence': evidence}
+    plane.client.collection('users').document(plane.uid).collection('memories').document(memory_id).set(row)
+
+
+def _ask_again(plane, *cids):  # noqa: F811
+    """Move the request to now, so what the test wrote until here is older than it."""
+    markers = plane.client.collection('users').document(plane.uid).collection('deleted_conversations')
+    for cid in cids:
+        markers.document(cid).update({'deleted_at': datetime.now(timezone.utc)})
 
 
 def test_a_memory_that_another_conversation_supports_is_never_erased(plane, route, monkeypatch, check):  # noqa: F811
@@ -182,11 +209,8 @@ def test_a_memory_that_another_conversation_supports_is_never_erased(plane, rout
     _fail_deletes(monkeypatch, route, plane, cids)
     _memory(plane, 'm-alone', 'syn-one')
     _memory(plane, 'm-shared', 'syn-two', 'syn-kept')
-    now = datetime.now(timezone.utc)
-    source = {'evidence_id': 'e', 'source_type': 'conversation', 'source_id': 'syn-kept', 'independence_group': 'g'}
-    old = {'id': 'm-old', 'uid': plane.uid, 'content': 'Likes invented tea.', 'category': 'interesting'}
-    old |= {'created_at': now, 'updated_at': now, 'conversation_id': 'syn-three', 'evidence': [source]}
-    plane.client.collection('users').document(plane.uid).collection('memories').document('m-old').set(old)
+    _old_memory(plane, 'm-old', 'syn-three', 'syn-kept')
+    _ask_again(plane, *cids)
 
     found, digest = check(cids)[1:]
     assert found == {'ready': 1, 'shared_memories': 2}
@@ -194,3 +218,54 @@ def test_a_memory_that_another_conversation_supports_is_never_erased(plane, rout
     assert check(cids)[1] == {'accepted': 1, 'shared_memories': 2}
     rows = plane.client.collection('users').document(plane.uid).collection('conversations')
     assert not any('deleted' in rows.document(cid).get().to_dict() for cid in cids[1:])
+
+
+def test_the_ordinary_delete_stops_half_way_on_a_shared_canonical_memory(plane, route, check):  # noqa: F811
+    """The older store erases such a memory with the first conversation; the canonical one refuses the whole delete."""
+    for cid in ('syn-new-a', 'syn-new-b', 'syn-old-a', 'syn-old-b'):
+        _conversation(plane, cid)
+    _memory(plane, 'm-new', 'syn-new-a', 'syn-new-b')
+    _old_memory(plane, 'm-old', 'syn-old-b', 'syn-old-a', 'syn-old-b')
+    user = plane.client.collection('users').document(plane.uid)
+    with TestClient(route.app, raise_server_exceptions=False) as client:
+        answers = [
+            client.delete(f'/v1/conversations/{cid}?cascade=true').status_code for cid in ('syn-new-a', 'syn-old-a')
+        ]
+    assert answers == [503, 204]
+    assert user.collection('memory_items').document('m-new').get().get('status') == 'active'
+    assert user.collection('conversations').document('syn-new-a').get().exists
+    assert not user.collection('memories').document('m-old').get().exists
+    assert check(['syn-new-a'])[1] == {'shared_memories': 1}
+
+
+def test_a_memory_the_person_corrected_after_asking_is_a_sign_of_use(plane, route, monkeypatch, check):  # noqa: F811
+    cids = ['syn-new', 'syn-old', 'syn-machine', 'syn-before']
+    _fail_deletes(monkeypatch, route, plane, cids)
+    _memory(plane, 'm-new', 'syn-new')
+    _old_memory(plane, 'm-old', 'syn-old', 'syn-old')
+    _old_memory(plane, 'm-before', 'syn-before', 'syn-before')
+    memories.edit_memory(plane.uid, 'm-before', 'Likes invented coffee.')
+    _ask_again(plane, *cids)
+    assert check(cids)[1] == {'ready': 4}
+
+    update_canonical_memory_content(plane.uid, 'm-new', 'Moved to another Toytown.', db_client=plane.client)
+    memories.edit_memory(plane.uid, 'm-old', 'Likes invented milk.')
+    _memory(plane, 'm-machine', 'syn-machine')
+    # Reviewed before these changes, then after them.
+    assert check(cids)[1] == {'ready': 1, 'changed_since_review': 3}
+    found = check(cids[::-1])[1]
+    assert found == {'ready': 1, 'used_after_request': 3, 'memory_by_person': 2, 'memory_changed': 1}
+
+
+def test_a_conversation_that_took_over_other_recordings_is_left_alone(plane, route, monkeypatch, check):  # noqa: F811
+    _fail_deletes(monkeypatch, route, plane, ['syn-survivor', 'syn-ready'])
+    user = plane.client.collection('users').document(plane.uid)
+    user.collection('conversations').document('syn-survivor').update({'sync_merged_from': ['syn-donor']})
+    _old_memory(plane, 'm-donor', 'syn-kept', 'syn-donor', 'syn-kept')
+    _ask_again(plane, 'syn-survivor')
+    found, digest = check(['syn-survivor', 'syn-ready'])[1:]
+    assert found == {'has_merged_sources': 1, 'ready': 1}
+    assert check(['syn-survivor', 'syn-ready'], '--execute', '--confirm', digest, '--limit', '5')[0] == 0
+    assert _drain_erasures(monkeypatch, route) == ['erased']
+    assert user.collection('conversations').document('syn-survivor').get().exists
+    assert user.collection('memories').document('m-donor').get().exists

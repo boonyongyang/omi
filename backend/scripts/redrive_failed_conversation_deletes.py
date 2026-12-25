@@ -2,45 +2,49 @@
 """Finish a closed list of conversation deletes that people asked for and that stopped half-way.
 
 A cascade delete records its marker (``users/{uid}/deleted_conversations/{id}``) first. If a later step failed, the
-conversation stayed and nothing retried it. ``complete_half_deleted_conversations.py`` scans every marker; this tool
-touches only the reviewed list it is given.
+conversation stayed and nothing retried it. This tool touches only the reviewed list it is given.
 
-The default is a read-only check that prints counts per state and never an id. ``--execute`` needs the digest of a
-check with the same input files and runtime. It checks each conversation again right before it, then calls
-``accept_deletion``: one commit hides the conversation and owes its full erasure, and it refuses if the row or the
-marker changed since that check. The regular runner erases it after checking the legal hold again.
-The erasure cannot be undone.
+The default is a read-only check that prints counts, never an id. ``--execute`` needs the digest of a check that found
+the same, so every run needs its own. It judges each conversation again right before ``accept_deletion``: one commit
+hides it and owes its erasure, and refuses if the row or the marker changed since. The regular runner checks the legal
+hold again and erases the conversation with its transcript, corrections, photos, screen frames, search entries, audio
+and tasks, and the memories and voice samples learned from it. That cannot be undone.
 
-A conversation is ``ready`` only if nothing shows that the person used it after asking: no write to the row, no new
-speech, no new or changed task, and no trace of an own edit at any time (title, summary, star, folder, sharing,
-transcript, speaker, calendar event, task). An own edit has no time, so it counts even if it may be older than the
-request. Opening a conversation, removing a task, and editing its memories leave nothing this tool can see. An edit of
-the events or tasks inside the row left no stamp before Nov 20 2026, and the December 2026 database copy reset the
-write times: of those edits it sees only a confirmed event and the times of a task.
+``ready`` means that nothing shows the person used it after asking. ``used_after_request`` means that something does,
+and ``signs`` counts what. ``memory_by_person`` is a memory from it that a person added, corrected or reviewed,
+``memory_changed`` one that a person or a machine changed. An own edit of the row has no time, so it counts even if it
+is older than the request. Check one target alone to see its signs.
 
-The cascade erases the conversation, its audio, also that of recordings merged into it, its tasks and its memories: every
-memory that names it as a source, also one that other sources support. A conversation with such a memory is
-``shared_memories``: the tool leaves it alone, and no target can clear that. The report counts both kinds of memories.
+A target can clear only these signs and ``excluded``. Three of the other states need another decision:
 
-The commit compares the row and the marker, not the tasks and memories. The runner erases some minutes later, or much
-later if it has to retry. A task or a memory written after the last check is erased too, and once a conversation is
-accepted only a legal hold or an account deletion stops its erasure, not the two lists.
+  shared_memories     Another source supports one of its memories. The older store erases such a memory. The canonical
+                      store refuses: the ordinary delete answers 503 and leaves the marker, the conversation and the
+                      memory, so this can be why the delete stopped half-way.
+  has_merged_sources  Other recordings were merged into it. Their memories, tasks and rows would go too, unjudged.
+  unknown_edits       It has a calendar link, an app result or a separation from another conversation. These have no
+                      time, and after the request the database copy of December 2026 reset the row's own time.
 
-Run the check again later: ``erased`` is the finished state, and ``accepted`` means the runner still owes the erasure.
+It cannot see that the person opened the conversation or removed a task or a memory. From before the database copy it
+cannot see an edit that was undone, and from before Nov 20 2026 a change of the events or tasks inside the row, except
+a confirmed event and the times of a task. A task or a memory written after the last check is erased too, but if a
+canonical memory gets another source by then, the erasure fails and stays owed. After the commit only a legal hold or
+an account deletion stops it, not the two lists. ``accepted`` means that the runner still owes it, ``erased`` that the
+conversation is gone; late copies of its raw audio can take another day.
 
     python scripts/redrive_failed_conversation_deletes.py --targets T --exclusions E --protected P
     python scripts/redrive_failed_conversation_deletes.py ... --execute --confirm <digest> --limit 1
 
 ``--targets`` is a JSON list of ``{"uid", "conversation_id", "marked_at", "reviewed_at", "mode", "cleared"}``.
 ``marked_at`` is the marker's own time. ``reviewed_at`` is when a person looked at this conversation: any later write
-stops it. ``mode`` must be ``cascade`` (the marker does not store it, so the list has to prove it). ``cleared`` lists
-the checks a person has decided for this one conversation: ``excluded`` or ``used_after_request``.
+stops it. ``mode`` must be ``cascade`` (the marker does not store it, so the list has to prove it). ``cleared`` names
+what a person decided for this one conversation: ``excluded``, or the exact signs.
 ``--exclusions`` and ``--protected`` are any text files with account ids. ``protected`` cannot be cleared. Only the
 exclusion list has to be fresh. Compare the two printed counts with the files: a swapped pair would make ``protected``
 clearable.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import logging
@@ -51,24 +55,31 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from database.owner_edit_fields import OWNER_EDIT_FIELDS
-from scripts.complete_half_deleted_conversations import runtime_bindings, runtime_client, runtime_digest
+from scripts.complete_half_deleted_conversations import _aware, runtime_bindings, runtime_client, runtime_digest
 
-CLEARABLE = frozenset({'excluded', 'used_after_request'})
 FIELDS = {'uid', 'conversation_id', 'marked_at', 'reviewed_at', 'mode', 'cleared'}
 MAX_LIST_AGE = timedelta(hours=24)
 # The move to another region wrote every row again. A row with that single write was not touched since.
 DATABASE_COPY_ENDED = datetime(2026, 12, 8, tzinfo=timezone.utc)
 # Traces of a person's own edit, or of another conversation that took over its recordings. Tested, never printed.
 OWN_EDITS = (*OWNER_EDIT_FIELDS, 'updated_at')
+# A person or a machine wrote these, and only the row's own write time can say when.
+UNSTAMPED = ('calendar_event', 'apps_results', 'capture_group_exclusions')
+SIGNS = (
+    *('row_written', 'new_speech', 'task_changed', 'event_confirmed', 'visibility'),
+    *('memory_by_person', 'memory_changed', *OWN_EDITS, *UNSTAMPED),
+)
+CLEARABLE = frozenset({'excluded', *SIGNS})
 ROW_FIELDS = (
-    *('deleted', 'sync_merged_into', 'merge_job_id', 'visibility', 'created_at', 'finished_at'),
-    *('structured.events', 'structured.action_items', *OWN_EDITS),
+    *('deleted', 'sync_merged_into', 'merge_job_id', 'sync_merged_from', 'visibility', 'created_at', 'finished_at'),
+    *('structured.events', 'structured.action_items', 'user_corrections_compressed', *OWN_EDITS, *UNSTAMPED),
 )
 TASK_TIMES = ('created_at', 'updated_at', 'completed_at')
 TASK_LIMIT = 200
@@ -76,6 +87,21 @@ TASK_LIMIT = 200
 
 class Refused(Exception):
     """The run must not start or go on. The text never holds an id."""
+
+
+class Found(NamedTuple):
+    state: str
+    signs: tuple[str, ...] = ()
+    memories: int = 0
+    # For ``ready``: the row and marker times that ``accept_deletion`` must meet.
+    reviewed: tuple[datetime, datetime] | None = None
+
+
+class Memory(NamedTuple):
+    id: str
+    shared: bool
+    changed_at: datetime
+    by_person: bool
 
 
 def private_text(path: str) -> str:
@@ -94,6 +120,10 @@ def account_list(path: str, *, fresh: bool) -> str:
     if not listed_ids(text):
         raise Refused('an account list is empty')
     return text
+
+
+def account_lists(args) -> tuple[str, str]:
+    return account_list(args.exclusions, fresh=True), account_list(args.protected, fresh=False)
 
 
 def listed_ids(text: str) -> int:
@@ -138,12 +168,13 @@ def _written(snapshot) -> datetime:
     return snapshot.update_time
 
 
-def state(client, target: dict, excluded: str, protected: str) -> tuple[str, tuple[datetime, datetime] | None]:
-    """What this conversation is now, and for ``ready`` the row and marker times that ``accept_deletion`` must meet."""
+def state(client, target: dict, excluded: str, protected: str, history: Callable) -> Found:
+    """What this conversation is now. Its memories are read only if nothing about the row or the account stops it."""
     from database.account_deletion_policy import account_deletion_blocks_access, normalize_account_deletion_status
     from database.conversation_batch_purge_jobs import TOMBSTONES, erasure_job_ref
     from database.conversations import has_created_calendar_events
     from database.legal_holds import LegalHoldActive, assert_account_deletion_permitted
+    from utils.batch_pipeline.missing_target_placement_guard import user_edited
 
     uid, conversation_id = target['uid'], target['conversation_id']
     user = client.collection('users').document(uid)
@@ -152,54 +183,75 @@ def state(client, target: dict, excluded: str, protected: str) -> tuple[str, tup
     owed = erasure_job_ref(client, uid, conversation_id).get(field_paths=['due_at']).exists
     data = row.to_dict() or {}
     if marker.exists and not row.exists:
-        return ('erased_job_open' if owed else 'erased'), None
+        return Found('erased_job_open' if owed else 'erased')
     if data.get('sync_merged_into') or data.get('merge_job_id'):
-        return 'merged', None
+        return Found('merged')
     if data.get('deleted') is True:
-        return ('accepted' if owed else 'accepted_without_job'), None
+        return Found('accepted' if owed else 'accepted_without_job')
     if owed:
-        return 'job_already_owed', None
+        return Found('job_already_owed')
     if not marker.exists:
-        return 'no_marker', None
+        return Found('no_marker')
     if uid in protected:
-        return 'protected', None
+        return Found('protected')
     if uid in excluded and 'excluded' not in target['cleared']:
-        return 'excluded', None
+        return Found('excluded')
     account = client.collection('account_deletions').document(uid).get(field_paths=['wipe_status'])
     status = normalize_account_deletion_status(
         marker_exists=account.exists, raw_status=(account.to_dict() or {}).get('wipe_status')
     )
     if account_deletion_blocks_access(status):
-        return 'account_deletion', None
+        return Found('account_deletion')
     try:
         assert_account_deletion_permitted(uid)
     except LegalHoldActive:
-        return 'held', None
+        return Found('held')
     if target['mode'] != 'cascade':
-        return 'unknown_mode', None
+        return Found('unknown_mode')
     marked_at = (marker.to_dict() or {}).get('deleted_at')
     if not isinstance(marked_at, datetime) or marked_at != target['marked_at']:
-        return 'marker_changed', None
+        return Found('marker_changed')
+    if data.get('sync_merged_from'):
+        return Found('has_merged_sources')
+    # The slow read comes first, so the tasks are as fresh as possible.
+    learned = memories(client, target, history(client, uid))
     task_times = _task_times(user, conversation_id)
     if task_times is None:
-        return 'too_many_tasks', None
+        return Found('too_many_tasks')
     inside = data.get('structured') or {}
     inner = [task.get(name) for task in inside.get('action_items') or [] for name in TASK_TIMES]
-    writes = [_written(row), *task_times, *(value for value in inner if isinstance(value, datetime))]
-    if max(writes) > target['reviewed_at']:
-        return 'changed_since_review', None
+    written = {
+        'row_written': [_written(row)],
+        'task_changed': [*task_times, *(value for value in inner if isinstance(value, datetime))],
+        'memory_by_person': [memory.changed_at for memory in learned if memory.by_person],
+        'memory_changed': [memory.changed_at for memory in learned if not memory.by_person],
+    }
+    if any(value > target['reviewed_at'] for values in written.values() for value in values):
+        return Found('changed_since_review')
+    if any(memory.shared for memory in learned):
+        return Found('shared_memories')
+    unstamped = [name for name in UNSTAMPED if data.get(name)]
+    if unstamped and marked_at <= DATABASE_COPY_ENDED and row.update_time > marked_at:
+        return Found('unknown_edits', tuple(unstamped))
+    signs = {name for name, values in written.items() if any(value > marked_at for value in values)}
+    if 'row_written' in signs:
+        signs.update(unstamped)
     # A row made or spoken after the request is another conversation under the same id.
     times = [data.get('created_at'), data.get('finished_at')]
-    used = (
-        max(writes) > marked_at
-        or any(not isinstance(value, datetime) or value > marked_at for value in times)
-        or has_created_calendar_events(inside)
-        or data.get('visibility') not in (None, 'private')
-        or any(data.get(name) for name in OWN_EDITS)
-    )
-    if used and 'used_after_request' not in target['cleared']:
-        return 'used_after_request', None
-    return 'ready', (row.update_time, marked_at)
+    if any(not isinstance(value, datetime) or value > marked_at for value in times):
+        signs.add('new_speech')
+    if has_created_calendar_events(inside):
+        signs.add('event_confirmed')
+    if data.get('visibility') not in (None, 'private'):
+        signs.add('visibility')
+    signs.update(name for name in OWN_EDITS if data.get(name))
+    # An empty list of corrections is stored packed, which is not empty.
+    if not user_edited({name: data.get(name) for name in ('user_corrections', 'user_corrections_compressed')}, uid):
+        signs.discard('user_corrections')
+    signs -= set(target['cleared'])
+    if signs:
+        return Found('used_after_request', tuple(sorted(signs)))
+    return Found('ready', (), len({memory.id for memory in learned}), (row.update_time, marked_at))
 
 
 def live_history(client, uid: str) -> list:
@@ -209,23 +261,25 @@ def live_history(client, uid: str) -> list:
     return MemoryService(db_client=client).history.all_live(uid)
 
 
-def memories(client, target: dict, history: list) -> tuple[int, int]:
-    """How many memories the cascade would erase: made only from this conversation, and supported by other sources too."""
+def memories(client, target: dict, history: list) -> list[Memory]:
+    """Every memory that names this conversation as a source, in both stores. One memory can be in both."""
     from models.product_memory import MemoryItemStatus
     from utils.memory.product_memory_read_service import fetch_authoritative_product_memory_items_for_source
 
-    conversation_id, shared = target['conversation_id'], {}
+    conversation_id, found = target['conversation_id'], []
     for item in fetch_authoritative_product_memory_items_for_source(target['uid'], conversation_id, db_client=client):
         here = [conversation_id in (evidence.source_id, evidence.conversation_id) for evidence in item.evidence]
         if item.status != MemoryItemStatus.tombstoned and any(here):
-            shared[item.memory_id] = not all(here)
-    for record in history:
-        memory = record.memory
+            by_person = item.user_asserted or (item.promotion or {}).get('user_review') is not None
+            found.append(Memory(item.memory_id, not all(here), item.updated_at, by_person))
+    for memory in (record.memory for record in history):
         here = [item.source_type == 'conversation' and item.source_id == conversation_id for item in memory.evidence]
         if memory.conversation_id == conversation_id or any(here):
-            other = memory.conversation_id not in (None, conversation_id) or not all(here)
-            shared[memory.id] = shared.get(memory.id, False) or other
-    return len(shared) - sum(shared.values()), sum(shared.values())
+            shared = memory.conversation_id not in (None, conversation_id) or not all(here)
+            # Every row of this store says ``reviewed``, so that flag says nothing. Old times can lack a zone.
+            by_person = memory.manually_added or memory.edited or memory.user_review is not None
+            found.append(Memory(memory.id, shared, _aware(memory.updated_at), by_person))
+    return found
 
 
 class QuietParser(argparse.ArgumentParser):
@@ -264,24 +318,22 @@ def main(argv=None) -> int:
 def run(args) -> int:
     from database.account_deletion_marker import account_deletion_firestore_client
 
-    targets = load_targets(args.targets)
-    excluded, protected = account_list(args.exclusions, fresh=True), account_list(args.protected, fresh=False)
+    targets, lists = load_targets(args.targets), account_lists(args)
     client, holds = runtime_client(), account_deletion_firestore_client()
     if (client.project, client._database) != (holds.project, holds._database):
         raise Refused('conversations and legal holds are in different databases')
+    history = functools.cache(live_history)
+    found = [state(client, target, *lists, history) for target in targets]
     bindings = runtime_bindings(client)
-    inputs = json.dumps([targets, excluded, protected], sort_keys=True, default=str).encode()
-    digest = runtime_digest({**bindings, 'inputs': hashlib.sha256(inputs).hexdigest()})
-    histories = {uid: live_history(client, uid) for uid in {target['uid'] for target in targets}}
-    counts = [memories(client, target, histories[target['uid']]) for target in targets]
-    states = [state(client, target, excluded, protected)[0] for target in targets]
-    states = ['shared_memories' if found == 'ready' and count[1] else found for found, count in zip(states, counts)]
-    people = len(histories)
+    seen = json.dumps([targets, lists, found], sort_keys=True, default=str).encode()
+    digest = runtime_digest({**bindings, 'seen': hashlib.sha256(seen).hexdigest()})
+    states, signs = Counter(one.state for one in found), Counter(sign for one in found for sign in one.signs)
     print(f'project={bindings["firestore_project"]} database={bindings["firestore_database"]} digest={digest}')
-    print(f'exclusion_ids={listed_ids(excluded)} protected_ids={listed_ids(protected)}')
-    print(f'conversations={len(targets)} people={people} {json.dumps(Counter(states), sort_keys=True)}')
-    only, shared = (sum(count[kind] for count in counts) for kind in (0, 1))
-    print(f'memories_only_here={only} memories_with_other_sources={shared} in={sum(count[1] > 0 for count in counts)}')
+    print(f'exclusion_ids={listed_ids(lists[0])} protected_ids={listed_ids(lists[1])}')
+    print(f'conversations={len(targets)} people={len({target["uid"] for target in targets})}')
+    print(f'states={json.dumps(states, sort_keys=True)}')
+    print(f'signs={json.dumps(signs, sort_keys=True)}')
+    print(f'memories_of_ready={sum(one.memories for one in found)}')
     if not args.execute:
         return 0
 
@@ -289,23 +341,23 @@ def run(args) -> int:
     from utils.conversations.deletion_batch_purge import accepts_conversation_deletes
 
     if args.confirm != digest:
-        raise Refused('--confirm does not match these input files and runtime')
+        raise Refused('--confirm is not the digest of a check that found the same')
     if not accepts_conversation_deletes():
         raise Refused('this runtime cannot dispatch the erasure')
-    ready = [target for target, found in zip(targets, states) if found == 'ready'][: args.limit]
+    ready = [target for target, one in zip(targets, found) if one.state == 'ready'][: args.limit]
     done, committing = 0, False
     try:
         for target in ready:
             if done:
                 time.sleep(args.pause)
-            if memories(client, target, live_history(client, target['uid']))[1]:
-                raise Refused('a conversation became shared_memories after the check')
-            now, reviewed = state(client, target, excluded, protected)
-            if now != 'ready':
-                raise Refused(f'a conversation became {now} after the check')
+            now = state(client, target, *lists, live_history)
+            if now.state != 'ready':
+                raise Refused(f'a conversation became {now.state} after the check')
+            if account_lists(args) != lists:
+                raise Refused('an account list changed after the check')
             committing = True
             conversation_tombstones.accept_deletion(
-                target['uid'], target['conversation_id'], expected_exists=True, reviewed=reviewed
+                target['uid'], target['conversation_id'], expected_exists=True, reviewed=now.reviewed
             )
             done, committing = done + 1, False
     finally:
