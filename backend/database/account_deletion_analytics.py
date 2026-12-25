@@ -1,8 +1,9 @@
 """When to ask PostHog to erase a deleted account, kept on its ``account_deletions/{uid}`` row.
 
-A finished wipe arms the first request in the same write that completes it, so nothing older is ever
-picked up. Apps can send events late or keep using the old account id, and PostHog then creates the
-person again: the request repeats every week until one finds nobody.
+A finished wipe arms the first request in the same write that completes it. Constraint: a deletion that
+had finished before this shipped is never armed, also when its wipe runs again. Apps can send events late
+or keep using the old account id, and PostHog then creates the person again: the request repeats every
+week for 90 days, and after that until one finds nobody.
 """
 
 from __future__ import annotations
@@ -16,13 +17,21 @@ from database._client import run_transactional
 from database.account_deletion_marker import account_deletion_collection, account_deletion_firestore_client
 
 ANALYTICS_ERASE_REPEAT_AFTER = timedelta(days=7)
+ANALYTICS_ERASE_WATCH_PERIOD = timedelta(days=90)
 ANALYTICS_ERASE_HELD_RETRY_AFTER = timedelta(days=1)
 _RETRY_BASE_DELAY = timedelta(minutes=5)
 _RETRY_MAX_DELAY = timedelta(hours=6)
 
 
-def armed_analytics_erase(now: datetime) -> dict[str, Any]:
-    """Fields the completing write sets: the first request is due at once."""
+def armed_analytics_erase(previous: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Fields the completing write adds: the first request is due at once.
+
+    ``previous`` is the row before that write. It is an older deletion when it had already completed
+    without a request, or when it carries no accepted deletion request at all; those add nothing.
+    """
+    first_completion = 'wipe_intent_at' in previous and 'wipe_completed_at' not in previous
+    if not first_completion and 'analytics_erase_requests' not in previous:
+        return {}
     return {'analytics_erase_due_at': now, 'analytics_erase_requests': 0, 'analytics_erase_failures': 0}
 
 
@@ -48,7 +57,7 @@ def _settle(row: dict[str, Any], patch: dict[str, Any], firestore_client: Any) -
     @firestore.transactional
     def _write(transaction) -> bool:
         snapshot = doc_ref.get(transaction=transaction)
-        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        data = snapshot.to_dict() or {}
         if data.get('analytics_erase_due_at') != row['analytics_erase_due_at']:
             return False
         transaction.update(doc_ref, patch)
@@ -60,12 +69,13 @@ def _settle(row: dict[str, Any], patch: dict[str, Any], firestore_client: Any) -
 def record_analytics_erase(
     row: dict[str, Any], persons_found: int, *, firestore_client: Any = None, now: datetime | None = None
 ) -> bool:
-    """PostHog accepted the request. True when no further request is needed."""
+    """PostHog accepted the request. True when this was the last one."""
     ts = now or datetime.now(timezone.utc)
     requests = int(row.get('analytics_erase_requests') or 0) + 1
-    # The first request finds the account itself; only a later one can show that nothing came back.
-    finished = requests > 1 and persons_found == 0
-    _settle(
+    # An empty answer early on proves little: another device can still open the app under the old id, and
+    # the retry after a lost answer finds nobody.
+    finished = persons_found == 0 and ts >= row['wipe_completed_at'] + ANALYTICS_ERASE_WATCH_PERIOD
+    written = _settle(
         row,
         {
             'analytics_erase_requests': requests,
@@ -75,7 +85,7 @@ def record_analytics_erase(
         },
         firestore_client,
     )
-    return finished
+    return written and finished
 
 
 def record_analytics_erase_failure(
@@ -95,14 +105,13 @@ def record_analytics_erase_failure(
     return failures
 
 
-def defer_held_analytics_erase(
-    row: dict[str, Any], *, firestore_client: Any = None, now: datetime | None = None
+def postpone_analytics_erase(
+    row: dict[str, Any], delay: timedelta, *, firestore_client: Any = None, now: datetime | None = None
 ) -> None:
-    """A legal hold is active: look again tomorrow, so the erase follows its release."""
-    due_at = (now or datetime.now(timezone.utc)) + ANALYTICS_ERASE_HELD_RETRY_AFTER
-    _settle(row, {'analytics_erase_due_at': due_at}, firestore_client)
+    """Nothing may be sent today (a legal hold, or a sign-in under this id): look again after ``delay``."""
+    _settle(row, {'analytics_erase_due_at': (now or datetime.now(timezone.utc)) + delay}, firestore_client)
 
 
 def stop_analytics_erase(row: dict[str, Any], *, firestore_client: Any = None) -> None:
-    """The account is not a finished deletion any more. A new completion arms it again."""
+    """The wipe is not complete any more. Its next completion arms the request again."""
     _settle(row, {'analytics_erase_due_at': firestore.DELETE_FIELD}, firestore_client)

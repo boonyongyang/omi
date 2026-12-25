@@ -61,12 +61,28 @@ def test_mark_wipe_completed_atomically_arms_t7_and_clears_stale_checks(client):
     assert 'post_delete_t7_check' not in stored
 
 
-def test_only_a_wipe_that_completes_now_is_due_for_the_analytics_erase(client):
+def test_only_a_deletion_that_first_completes_now_is_due_for_the_analytics_erase(client):
     markers = client.collection('account_deletions')
-    markers.document('completed-before').set({'wipe_status': 'completed', 'wipe_completed_at': NOW})
+    accepted = {'wipe_status': 'running', 'wipe_intent_at': NOW}
+
+    def complete(uid):
+        transitions.mark_wipe_completed(client.transaction(), markers.document(uid), operation_id=uuid.uuid4().hex)
+
+    # Two deletions that had finished before this shipped and are wiped again, one per way to get there.
+    for uid in ('rechecked', 'late-vm'):
+        markers.document(uid).set(accepted | {'wipe_status': 'completed', 'wipe_completed_at': NOW})
+    assert transitions._reopen_wipe_txn(
+        client.transaction(), markers.document('rechecked'), {'clean': False}, operation_id='reopen'
+    )
+    assert transitions.record_late_agent_vm_cleanup(
+        client.transaction(), markers.document('late-vm'), 'vm', 'zone', operation_id='late'
+    )
+    markers.document('late-vm').update({'late_agent_vm_cleanup': firestore.DELETE_FIELD})
     for uid in ('first', 'second'):
-        markers.document(uid).set({'wipe_status': 'running'})
-        transitions.mark_wipe_completed(client.transaction(), markers.document(uid), operation_id=f'complete-{uid}')
+        markers.document(uid).set(accepted)
+    for uid in ('rechecked', 'late-vm', 'first', 'second'):
+        complete(uid)
+        assert markers.document(uid).get().to_dict()['wipe_status'] == 'completed'
 
     def due(**kwargs):
         return analytics_db.list_due_analytics_erases(10, firestore_client=client, **kwargs)
@@ -75,7 +91,7 @@ def test_only_a_wipe_that_completes_now_is_due_for_the_analytics_erase(client):
     assert (first['uid'], second['uid']) == ('first', 'second')
     assert [row['uid'] for row in due(after=first['analytics_erase_due_at'])] == ['second']
 
-    assert analytics_db.record_analytics_erase(first, 1, firestore_client=client) is False
+    assert analytics_db.record_analytics_erase(first, 0, firestore_client=client) is False
     analytics_db.stop_analytics_erase(second, firestore_client=client)
     assert due() == []
     assert 'analytics_erase_due_at' not in markers.document('second').get().to_dict()
@@ -85,8 +101,9 @@ def test_only_a_wipe_that_completes_now_is_due_for_the_analytics_erase(client):
     # The first copy of the row is out of date and must not move the schedule.
     analytics_db.stop_analytics_erase(first, firestore_client=client)
     assert due(now=a_week_later) == [again]
-    assert analytics_db.record_analytics_erase(again, 0, firestore_client=client) is True
-    assert due(now=a_week_later) == []
+    the_end = again['wipe_completed_at'] + analytics_db.ANALYTICS_ERASE_WATCH_PERIOD
+    assert analytics_db.record_analytics_erase(again, 0, firestore_client=client, now=the_end) is True
+    assert due(now=the_end + timedelta(days=365)) == []
 
 
 def test_deferred_t7_row_yields_to_newer_due_rows(client):

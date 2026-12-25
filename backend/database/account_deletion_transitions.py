@@ -76,7 +76,7 @@ def mark_wipe_completed(transaction, doc_ref, *, operation_id: str) -> bool:
             'post_delete_t7_due_at': completed_at + POST_DELETE_RECHECK_DELAY,
             'post_delete_t7_attempts': 0,
             'post_delete_t7_check': firestore.DELETE_FIELD,
-            **armed_analytics_erase(completed_at),
+            **armed_analytics_erase(data, completed_at),
         },
         merge=True,
         preimage=snapshot,

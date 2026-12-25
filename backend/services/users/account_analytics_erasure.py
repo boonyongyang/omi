@@ -22,9 +22,11 @@ from services.users.account_deletion_recheck import sign_in_exists
 logger = logging.getLogger(__name__)
 
 RECONCILE_INTERVAL_SECONDS = 300
-# A personal API key limited to person:read and person:write on this project (see the runbook).
+# A personal API key limited to person:write on this project (see the runbook).
 _KEY_ENV = 'POSTHOG_PERSON_ERASE_API_KEY'
 _BULK_DELETE_URL = 'https://us.posthog.com/api/projects/302298/persons/bulk_delete/'
+# The hold gate lives 20 seconds. httpx applies its connect limit to every address of the host.
+_TIMEOUT = httpx.Timeout(legal_holds.ERASE_RPC_SECONDS, connect=1.0)
 # About an hour and a half of failures in a row.
 _ALARM_AFTER_FAILURES = 5
 _SCAN = GuardedScan('account_analytics_erase', page_size=25, max_pages=1, deadline_seconds=120.0)
@@ -49,7 +51,7 @@ def _request_erase(uid: str) -> int:
             _BULK_DELETE_URL,
             json={'distinct_ids': [uid], 'delete_events': True, 'delete_recordings': True},
             headers={'Authorization': f'Bearer {_key()}'},
-            timeout=legal_holds.ERASE_RPC_SECONDS,
+            timeout=_TIMEOUT,
         )
     except httpx.HTTPError as error:
         raise AnalyticsEraseFailed(type(error).__name__) from None
@@ -57,10 +59,11 @@ def _request_erase(uid: str) -> int:
         raise AnalyticsEraseFailed(f'http_{response.status_code}')
     try:
         body = response.json()
-        found, errors = body['persons_found'], body.get('deletion_errors')
-    except (ValueError, KeyError, TypeError, AttributeError):
+        found, errors = int(body['persons_found']), body['deletion_errors']
+        taken = int(body['persons_deleted']) + int(body['persons_queued_for_deletion'])
+    except (ValueError, KeyError, TypeError):
         raise AnalyticsEraseFailed('unreadable_answer') from None
-    if errors or not isinstance(found, int):
+    if errors or taken < found:
         raise AnalyticsEraseFailed('partial')
     return found
 
@@ -71,17 +74,20 @@ def _erase(row: dict[str, Any]) -> bool:
     try:
         with legal_holds.background_erase_gate(uid):
             # Read inside the gate: from here until the answer no hold can be placed.
-            deleted = (read_account_deletion_marker(uid) or {}).get('wipe_status') == 'completed'
-            if not deleted or sign_in_exists(uid):
-                logger.warning('event=account_analytics_erase outcome=stopped wipe_completed=%s', str(deleted).lower())
+            if (read_account_deletion_marker(uid) or {}).get('wipe_status') != 'completed':
+                logger.warning('event=account_analytics_erase outcome=stopped')
                 erase_db.stop_analytics_erase(row)
+                return True
+            if sign_in_exists(uid):
+                logger.warning('event=account_analytics_erase outcome=sign_in_exists')
+                erase_db.postpone_analytics_erase(row, erase_db.ANALYTICS_ERASE_REPEAT_AFTER)
                 return True
             legal_holds.assert_background_erase_permitted(uid)
             with legal_holds.background_erase_request(uid):
                 found = _request_erase(uid)
     except legal_holds.LegalHoldActive:
         logger.info('event=account_analytics_erase outcome=held')
-        erase_db.defer_held_analytics_erase(row)
+        erase_db.postpone_analytics_erase(row, erase_db.ANALYTICS_ERASE_HELD_RETRY_AFTER)
         return True
     except Exception as error:
         failures = erase_db.record_analytics_erase_failure(row)
