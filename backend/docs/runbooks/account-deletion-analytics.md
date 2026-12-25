@@ -11,13 +11,19 @@ session recordings. The wipe never waits for PostHog. Code:
    late VM makes its wipe run again.
 2. Every five minutes one backend-sync instance sends the due accounts, at most 25 per pass.
 3. Right before each request it checks that the marker still says `completed`, that nobody can sign in
-   with the id, and that no legal hold is active. The hold gate stays closed until PostHog answers.
-   PostHog then deletes on its own: a hold placed after the answer comes too late.
+   with the id, and that no legal hold is active. The hold gate stays closed until PostHog answers, for
+   20 seconds at most. PostHog then deletes on its own: a hold placed after that comes too late.
 4. The request repeats every 7 days for 90 days, and after that until one finds nobody. An app that was
    never signed out can keep sending under the old id, and PostHog then creates the person again.
 
-**Limit:** a device that first sends more than 90 days after the deletion is not covered. The number is
-`ANALYTICS_ERASE_WATCH_PERIOD`.
+**Limits**
+
+- Events sent after the first accepted request stay in PostHog. A repeat removes the person and the
+  recordings again, but PostHog queues the event deletion only once per person. Such an account gets
+  `analytics_erase_returned_at` on its row and logs `outcome=returned`. Its late events need a deletion
+  request by query in PostHog, which only an organization admin can make.
+- Anything sent after the last request is not covered. That request is the first one more than 90 days
+  after the deletion (`ANALYTICS_ERASE_WATCH_PERIOD`) that finds nobody.
 
 | Case | What happens |
 | --- | --- |
@@ -53,11 +59,13 @@ person profile stay: these are the events of our MCP server (`utils/mcp_analytic
 
 - `omi_scan_loop_rows_total{loop="account_analytics_erase"}`: `error` is a failed request, `progressed`
   is every other account handled, also held and stopped ones.
-- `event=account_analytics_erase outcome=accepted|failed|held|sign_in_exists|stopped` is logged for each
-  account, without its id.
+- `event=account_analytics_erase outcome=accepted|returned|failed|held|sign_in_exists|stopped` is logged
+  for each account, without its id.
 - Five failures in a row for one account, about an hour and a half, log
   `event=account_deletion_recheck_failed stage=analytics`, which the existing alert reads. The rows are
   those in `account_deletions` with `analytics_erase_failures >= 5`.
+- An account that old code finished while a release was rolling out is never due. Count them once after
+  the release: `wipe_completed_at` later than its start and no `analytics_erase_requests`.
 - The Go deletion worker does not start this erase. Add it there before that worker completes real wipes.
 
 After the key is in place, delete a QA account that has events. Its row must show

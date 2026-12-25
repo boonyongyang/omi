@@ -97,6 +97,8 @@ def _erase(row: dict[str, Any]) -> bool:
             logger.error('event=account_deletion_recheck_failed stage=analytics failures=%d', failures)
         raise
     finished = erase_db.record_analytics_erase(row, found)
+    if erase_db.analytics_person_returned(row, found):
+        logger.warning('event=account_analytics_erase outcome=returned')
     logger.info(
         'event=account_analytics_erase outcome=accepted request=%d persons_found=%d finished=%s',
         int(row.get('analytics_erase_requests') or 0) + 1,

@@ -74,18 +74,25 @@ def record_analytics_erase(
     requests = int(row.get('analytics_erase_requests') or 0) + 1
     # An empty answer early on proves little: another device can still open the app under the old id, and
     # the retry after a lost answer finds nobody.
-    finished = persons_found == 0 and ts >= row['wipe_completed_at'] + ANALYTICS_ERASE_WATCH_PERIOD
-    written = _settle(
-        row,
-        {
-            'analytics_erase_requests': requests,
-            'analytics_erase_failures': 0,
-            'analytics_erase_last_at': ts,
-            'analytics_erase_due_at': firestore.DELETE_FIELD if finished else ts + ANALYTICS_ERASE_REPEAT_AFTER,
-        },
-        firestore_client,
+    finished = (
+        persons_found == 0
+        and not row.get('analytics_erase_failures')
+        and ts >= row['wipe_completed_at'] + ANALYTICS_ERASE_WATCH_PERIOD
     )
-    return written and finished
+    patch = {
+        'analytics_erase_requests': requests,
+        'analytics_erase_failures': 0,
+        'analytics_erase_last_at': ts,
+        'analytics_erase_due_at': firestore.DELETE_FIELD if finished else ts + ANALYTICS_ERASE_REPEAT_AFTER,
+    }
+    if analytics_person_returned(row, persons_found):
+        patch['analytics_erase_returned_at'] = ts
+    return _settle(row, patch, firestore_client) and finished
+
+
+def analytics_person_returned(row: dict[str, Any], persons_found: int) -> bool:
+    """An app sent events after an accepted request. PostHog erases the person again, but not those events."""
+    return persons_found > 0 and 'analytics_erase_last_at' in row
 
 
 def record_analytics_erase_failure(

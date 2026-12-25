@@ -170,9 +170,25 @@ def test_a_quiet_account_is_asked_about_every_week_for_90_days(world):
     assert row['analytics_erase_requests'] == 14
 
 
-def test_a_person_that_comes_back_after_a_quiet_week_is_erased_again(world):
-    asked = _run_for(world, 30, {0: _accepted(1), 7: _accepted(0), 14: _accepted(1)})
+def test_a_person_that_comes_back_after_a_quiet_week_is_erased_again_and_marked(world, caplog):
+    with caplog.at_level('INFO'):
+        asked = _run_for(world, 14, {0: _accepted(1), 7: _accepted(0)})
+        assert 'analytics_erase_returned_at' not in world.db.rows[ROW]
+        assert 'outcome=returned' not in caplog.text
+        asked += _run_for(world, 30, {14: _accepted(1)})
     assert asked == [0, 7, 14, 21, 28]
+    # PostHog queues the event deletion once per person, so the later events are still there.
+    assert world.db.rows[ROW]['analytics_erase_returned_at'] == NOW + timedelta(days=14)
+    assert caplog.text.count('outcome=returned') == 1 and caplog.text.count('outcome=accepted') == 5
+    assert UID not in caplog.text
+
+
+def test_a_person_found_after_a_second_wipe_is_marked_too(world):
+    _run_for(world, 1, {0: _accepted(1)})
+    row = world.db.rows[ROW]
+    world.db.rows[ROW] = {**row, **erase_db.armed_analytics_erase(row, NOW + timedelta(days=3))}
+    _run_for(world, 5, {3: _accepted(1)})
+    assert world.db.rows[ROW]['analytics_erase_returned_at'] == NOW + timedelta(days=3)
 
 
 def test_an_account_still_sending_after_90_days_is_asked_about_until_it_stops(world):
@@ -182,6 +198,16 @@ def test_an_account_still_sending_after_90_days_is_asked_about_until_it_stops(wo
 def test_a_lost_answer_does_not_end_the_requests(world):
     # PostHog erased the person but the answer never came, so the retry finds nobody.
     assert _run_for(world, 16, {7: httpx.ReadTimeout('slow')}) == [0, 7, 8, 15]
+
+
+def test_a_lost_answer_after_90_days_does_not_end_the_requests(world):
+    assert _run_for(world, 200, {91: httpx.ReadTimeout('slow')})[-3:] == [91, 92, 99]
+
+
+def test_a_person_deleted_before_the_answer_counts_as_accepted(world):
+    world.answers = [_accepted(1, persons_deleted=1, persons_queued_for_deletion=0)]
+    assert erasure.reconcile_account_analytics_erases() == {'handled': 1, 'failed': 0}
+    assert world.db.rows[ROW]['analytics_erase_requests'] == 1
 
 
 @pytest.mark.parametrize(
@@ -224,6 +250,7 @@ def test_retries_slow_down_to_six_hours_and_raise_the_deletion_alarm(world, capl
         assert ('event=account_deletion_recheck_failed stage=analytics' in caplog.text) is (len(delays) >= 5)
         world.now = due
     assert delays == [5, 10, 20, 40, 80, 160, 320, 360, 360]
+    assert UID not in caplog.text
 
     erasure.reconcile_account_analytics_erases()
     assert world.db.rows[ROW]['analytics_erase_failures'] == 0
