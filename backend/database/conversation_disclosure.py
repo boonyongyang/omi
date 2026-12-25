@@ -44,8 +44,11 @@ def _interval(segment, *, point_limit: float | None = None) -> tuple[float, floa
 
 
 def transcript_fits_card(segments: object, duration: float) -> bool:
-    """Only for a fully authorized card. STT can timestamp a word at a single interior instant."""
-    if not isinstance(segments, list) or not segments:
+    """Only for a fully authorized card. STT can timestamp a word at a single interior instant.
+
+    A Finish with no speech has no lines, so none of them is outside the card.
+    """
+    if not isinstance(segments, list):
         return False
     try:
         return all(_interval(segment, point_limit=duration)[1] <= duration for segment in segments)

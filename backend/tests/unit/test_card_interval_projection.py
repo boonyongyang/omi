@@ -260,3 +260,29 @@ def test_point_timestamps_preserve_notes_only_inside_a_fully_authorized_card(sto
     for projected in (str(owner), shared):
         assert ('stored title' in projected) is (case == 'interior')
         assert ('stored notes' in projected) is (case == 'interior')
+
+
+@pytest.mark.parametrize('case', ['silent', 'cut', 'uncovered', 'withheld'])
+def test_finish_without_speech_opens_unless_something_was_removed(store, monkeypatch, case):
+    """The silent Finish row has no lines: an empty transcript alone must not answer 404."""
+    monkeypatch.setattr(routes, 'live_recap_enabled', lambda uid: False)
+    card = store._rows['visible']
+    card.update(v3_recording_ids=['source'], structured=dict(title='No speech detected', overview=''))
+    card['transcript_segments'] = zlib.compress(b'[]')
+    end = AT + timedelta(seconds=5) if case == 'uncovered' else card['finished_at']
+    source = store._rows['source'] = _row(
+        'source', recording=True, claims=[dict(conversation_id='visible', start=AT, end=end)]
+    )
+    if case == 'cut':
+        source['deleted_spans'] = [dict(start=AT + timedelta(seconds=4), end=AT + timedelta(seconds=5))]
+    elif case == 'withheld':
+        source['v3_audio_purge_pending'] = True
+
+    if case == 'silent':
+        served = routes.get_conversation_by_id('visible', None, None, UID)
+        assert served['structured']['title'] == 'No speech detected'
+        assert served['transcript_segments'] == []
+        return
+    with pytest.raises(HTTPException) as refused:
+        routes.get_conversation_by_id('visible', None, None, UID)
+    assert refused.value.status_code == 404
