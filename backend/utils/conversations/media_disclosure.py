@@ -86,6 +86,11 @@ def _valid_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and '/' not in value
 
 
+# Where the card is in the pipeline, never what was said: without it a client shows a recording
+# that is still going as finished, and stops asking for news.
+STATE_FIELDS = ('tile_state', 'home_step', 'v3_derived')
+
+
 class IntervalView(dict[str, Any]):
     """Output only. Never enrich this subset with stored derivatives of the entire card."""
 
@@ -191,7 +196,7 @@ def _project(
     if not result.row:
         return None
     view = IntervalView(result.row, structured={'title': '', 'overview': ''})
-    view.update({k: row[k] for k in ('visibility', 'source', 'discarded') if k in row})
+    view.update({k: row[k] for k in ('visibility', 'source', 'discarded', *STATE_FIELDS) if k in row})
     return view
 
 
@@ -269,6 +274,7 @@ def _owner_text(row: dict[str, Any]) -> IntervalView:
         'discarded',
         'structured',
         'transcript_segments',
+        *STATE_FIELDS,
     )
     return IntervalView({key: row[key] for key in fields if key in row})
 

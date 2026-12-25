@@ -286,3 +286,16 @@ def test_finish_without_speech_opens_unless_something_was_removed(store, monkeyp
     with pytest.raises(HTTPException) as refused:
         routes.get_conversation_by_id('visible', None, None, UID)
     assert refused.value.status_code == 404
+
+
+@pytest.mark.parametrize('claims', ['late', 'none'])
+def test_reduced_card_still_says_where_it_is(store, claims):
+    """The app keeps refreshing a live card by its state, so a reduced one must carry it."""
+    card = store._rows['visible']
+    card.update(v3_recording_ids=['source'], v3_derived=True, status='in_progress', tile_state='live')
+    late = [dict(conversation_id='visible', start=AT + timedelta(seconds=0.5), end=card['finished_at'])]
+    store._rows['source'] = _row('source', recording=True, claims=late if claims == 'late' else [])
+    card['transcript_segments'] = zlib.compress(json.dumps([dict(start=2, end=3, is_user=True, text='kept')]).encode())
+    served = routes.get_conversation_by_id('visible', None, None, UID)
+    assert (served['status'], served['tile_state'], served['v3_derived']) == ('in_progress', 'live', True)
+    assert 'kept' in str(served['transcript_segments']) and 'v3_recording_ids' not in served
